@@ -115,3 +115,18 @@ def test_rows_without_a_duration_do_not_crash_waqf_fit():
     rows = [{"reciter_slug": "x", "asr": "a", "label": "b", "align_distance": 0.1}]
     assert quality.waqf_fit(rows) == []
     assert quality.label_fit(rows)[0].segments == 1
+
+
+def test_a_transcript_without_a_label_is_not_a_bad_match():
+    """Requiring only the transcript let these through, and corpus-wide 380 of
+    the 381 rows at a perfect mismatch were exactly this shape -- enough on
+    their own to pull p01 to 0.000 for five reciters with nothing misaligned.
+    """
+    rows = [row("x", distance=0.02) for _ in range(99)]
+    rows.append(row("x", distance=1.0, label=None))
+
+    fit = quality.label_fit(rows)[0]
+    assert fit.scored == 99
+    assert fit.p01 > 0.9, f"an absent label became the worst match: {fit.p01}"
+    assert fit.under_050 == 0.0
+    assert fit.no_label == 0.01

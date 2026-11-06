@@ -94,8 +94,13 @@ class LabelFit:
 def label_fit(rows: Sequence[Dict[str, Any]]) -> List[LabelFit]:
     """One row per reciter, worst mean distance first.
 
-    Segments with no transcript are excluded from the distance figures rather
-    than counted at their stored value.  A clip outside the recogniser's
+    A segment is scored only when it has *both* a transcript and a label.
+    Either missing means there was nothing to compare, and the stored value is
+    then the aligner's 1.0 for an empty side -- the absence of a measurement
+    rather than a bad one.  Requiring only the transcript was not enough:
+    corpus-wide, 380 of the 381 rows sitting at a perfect mismatch had a
+    transcript and no label, and they alone pulled p01 to 0.000 for five
+    reciters while nothing was actually misaligned.  A clip outside the recogniser's
     duration window is never sent to it, so the aligner compares an *empty*
     hypothesis against a real reference span and stores a distance of 1.0.
     That number is not a measurement of label fit -- it is the absence of one,
@@ -111,7 +116,8 @@ def label_fit(rows: Sequence[Dict[str, Any]]) -> List[LabelFit]:
     out = []
     for reciter, group in by.items():
         scored = [1.0 - r["align_distance"] for r in group
-                  if r.get("align_distance") is not None and r.get("asr")]
+                  if r.get("align_distance") is not None
+                  and r.get("asr") and r.get("label")]
         short = 0
         comparable = 0
         for row in group:
