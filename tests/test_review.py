@@ -269,3 +269,25 @@ def test_a_first_segment_is_offered_no_merge(tmp_path):
     text = page.read_text(encoding="utf-8")
     assert 'data-act="drop"' in text
     assert 'data-act="merge"' not in text
+
+
+def test_an_untranscribed_row_says_so_instead_of_scoring_zero(tmp_path):
+    """The exact confusion a reviewer hit on the page: these rows printed
+    "match 0.000" beside a "heard" and a "label" both reading "none", so the
+    corpus's worst score sat next to two identical-looking fields. Nothing was
+    compared, and the line should say that."""
+    page = review.build_page(
+        [("Longest", "why", [row("a", 76.0, 1.0, asr=None, label=None)])], {},
+        tmp_path / "r.html")
+    text = page.read_text(encoding="utf-8")
+    assert "not transcribed" in text
+    assert "match 0.000" not in text
+
+
+def test_a_transcript_with_no_label_is_named_too(tmp_path):
+    page = review.build_page(
+        [("Worst", "why", [row("a", 9.0, 1.0, label=None)])], {},
+        tmp_path / "r.html")
+    text = page.read_text(encoding="utf-8")
+    assert "no label" in text
+    assert "match 0.000" not in text

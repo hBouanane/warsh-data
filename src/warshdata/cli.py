@@ -565,7 +565,7 @@ def cmd_review(args: argparse.Namespace) -> int:
         before = len(rows)
         rows = review.within(rows, args.min_seconds, args.max_seconds)
         print(f"{scope}: {len(rows)} of {before} segments inside the "
-              f"duration window")
+              f"duration window", flush=True)
     if not rows:
         print("Nothing left after filtering.", file=sys.stderr)
         return 1
@@ -604,8 +604,17 @@ def cmd_review(args: argparse.Namespace) -> int:
         print("Nothing to review.", file=sys.stderr)
         return 1
 
-    print(f"Fetching audio for {len(wanted)} segment(s) from {args.repo} ...")
-    clips = review.fetch_clips(args.repo, list(wanted.values()), workers=args.workers)
+    source_count = len({r["source_id"] for r in wanted.values()})
+    where = f"{args.local}" if args.local else args.repo
+    print(f"Fetching audio for {len(wanted)} segment(s) across "
+          f"{source_count} recording(s) from {where} ...", flush=True)
+
+    def shard(source_id, done, total) -> None:
+        print(f"  {done}/{total}  {source_id}", flush=True)
+
+    clips = review.fetch_clips(
+        args.repo, list(wanted.values()), workers=args.workers,
+        local_root=Path(args.local) if args.local else None, on_shard=shard)
     missing = len(wanted) - len(clips)
     if missing:
         print(f"warning: {missing} segment(s) had no audio", file=sys.stderr)
@@ -627,7 +636,8 @@ def cmd_review(args: argparse.Namespace) -> int:
             b = chosen[-1].get("duration_seconds") or 0
             print(f"  {heading}: {len(chosen)} ({a:.1f}s to {b:.1f}s)")
     print("")
-    print(f"Wrote {page} ({page.stat().st_size / 1e6:.1f} MB, self-contained)")
+    print(f"Wrote {page} ({page.stat().st_size / 1e6:.1f} MB, self-contained)",
+          flush=True)
     return 0
 
 
@@ -719,6 +729,28 @@ def cmd_local_manifest(args: argparse.Namespace) -> int:
         print(f"No shards under {args.root}/data/*/*.parquet", file=sys.stderr)
         return 1
     print(f"Wrote {count} rows to {out}")
+    return 0
+
+
+def cmd_explore(args: argparse.Namespace) -> int:
+    """Serve a browser for the corpus: pick a reciter, pick what is wrong."""
+    from .explore_server import serve
+
+    manifest = Path(args.manifest)
+    if not manifest.exists():
+        print(f"No manifest at {manifest}. Build one with:", file=sys.stderr)
+        print(f"  warsh-data manifest {args.repo} -o {manifest}",
+              file=sys.stderr)
+        return 1
+
+    local = Path(args.local) if args.local else None
+    if local is None and Path("corpus").is_dir():
+        # Pulling is the thing that makes this usable, so a tree that is
+        # already there is used without having to be named again.
+        local = Path("corpus")
+
+    serve(manifest, args.repo, port=args.port, local_root=local,
+          corrections_path=Path(args.corrections))
     return 0
 
 
@@ -824,9 +856,24 @@ def build_parser() -> argparse.ArgumentParser:
                    help="ignore segments longer than this")
     p.add_argument("-n", "--count", type=int, default=10,
                    help="segments per section (default: 10)")
+    p.add_argument("--local", metavar="ROOT",
+                   help="read clips from a tree left by `pull` instead of the "
+                        "hub; anything missing still comes from the hub")
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("-o", "--output", default="out/review.html")
     p.set_defaults(func=cmd_review)
+
+    p = sub.add_parser("explore", help="browse the corpus by reciter and listen")
+    p.add_argument("repo", nargs="?", default="Haitam03/warsh-v3",
+                   help="dataset repo to fetch clips from when not pulled")
+    p.add_argument("--manifest", default="full.jsonl")
+    p.add_argument("--local", metavar="ROOT",
+                   help="pulled shards to serve clips from (default: ./corpus "
+                        "when it exists)")
+    p.add_argument("--corrections", default="corrections.jsonl",
+                   help="where the page saves decisions (default: corrections.jsonl)")
+    p.add_argument("--port", type=int, default=8800)
+    p.set_defaults(func=cmd_explore)
 
     p = sub.add_parser("pull", help="download a corpus's shards locally")
     p.add_argument("repo", help="HF dataset repo id")

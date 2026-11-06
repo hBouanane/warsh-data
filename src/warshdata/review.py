@@ -23,7 +23,7 @@ import base64
 import collections
 import html
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 __all__ = ["pick", "unlabelled", "by_reciter", "within", "reciters",
            "previous_ids", "fetch_clips", "build_page"]
@@ -129,21 +129,52 @@ def unlabelled(rows, n: int):
 
 
 def fetch_clips(repo_id: str, rows: Sequence[Dict[str, Any]],
-                token: Optional[str] = None, workers: int = 8) -> Dict[str, bytes]:
+                token: Optional[str] = None, workers: int = 8,
+                local_root: Optional[Path] = None,
+                on_shard: Optional[Callable[[str, int, int], None]] = None
+                ) -> Dict[str, bytes]:
     """FLAC bytes for each row's ``segment_id``, keyed by it.
 
     Rows are grouped by source first, so asking for several segments of one
-    recording costs one shard read rather than one per segment.
+    recording costs one shard read rather than one per segment.  That still
+    means a whole shard per source -- the audio is most of its bytes and there
+    is no way to fetch one row's audio alone -- so ten segments spread across
+    ten recordings is a few hundred megabytes off the hub.
+
+    ``local_root`` reads from a tree left by ``pull`` instead, which is the
+    difference between seconds and minutes once a reciter is under review.
+    Anything missing locally still comes from the hub, so a partial pull is
+    useful rather than an error.
     """
     import concurrent.futures as futures
-
-    from huggingface_hub import HfFileSystem
-
-    from .hub import _open_projected
 
     wanted: Dict[str, set] = collections.defaultdict(set)
     for row in rows:
         wanted[row["source_id"]].add(row["segment_id"])
+
+    clips: Dict[str, bytes] = {}
+    sources = sorted(wanted)
+
+    if local_root is not None:
+        from .pull import local_clip
+
+        remaining = []
+        for source_id in sources:
+            got = False
+            for segment_id in wanted[source_id]:
+                data = local_clip(Path(local_root), source_id, segment_id)
+                if data:
+                    clips[segment_id] = data
+                    got = True
+            if not got:
+                remaining.append(source_id)
+        sources = remaining
+        if not sources:
+            return clips
+
+    from huggingface_hub import HfFileSystem
+
+    from .hub import _open_projected
 
     fs = HfFileSystem(token=token)
 
@@ -152,7 +183,7 @@ def fetch_clips(repo_id: str, rows: Sequence[Dict[str, Any]],
         try:
             table = _open_projected(fs, path).read(columns=["segment_id", "audio"])
         except Exception as exc:
-            print(f"warning: could not read {source_id}: {exc}")
+            print(f"warning: could not read {source_id}: {exc}", flush=True)
             return {}
         found = {}
         for segment_id, blob in zip(table.column("segment_id").to_pylist(),
@@ -161,10 +192,13 @@ def fetch_clips(repo_id: str, rows: Sequence[Dict[str, Any]],
                 found[segment_id] = blob.get("bytes") or b""
         return found
 
-    clips: Dict[str, bytes] = {}
+    done = 0
     with futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        for got in pool.map(read_one, sorted(wanted)):
+        for source_id, got in zip(sources, pool.map(read_one, sources)):
+            done += 1
             clips.update(got)
+            if on_shard is not None:
+                on_shard(source_id, done, len(sources))
     return clips
 
 
@@ -175,7 +209,15 @@ def _fmt(seconds: float) -> str:
 
 def _facts(row: Dict[str, Any]) -> str:
     out = [_fmt(row.get("duration_seconds") or 0)]
-    if row.get("align_distance") is not None:
+    if not row.get("asr"):
+        # No transcript means nothing was compared. The aligner still stores
+        # 1.0 for the empty side, and printing that as "match 0.000" next to
+        # two fields reading "none" is what made these look like the corpus's
+        # worst misalignments when they are a segmentation failure instead.
+        out.append("not transcribed")
+    elif not row.get("label"):
+        out.append("no label")
+    elif row.get("align_distance") is not None:
         # Shown as a similarity: the stored field is a distance, where 0 means
         # identical, and that reads backwards to every human who sees it.
         out.append(f"match {1.0 - row['align_distance']:.3f}")

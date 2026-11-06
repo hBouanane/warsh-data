@@ -8,3 +8,12 @@ venv/
 /segments/
 *.wav
 *.mp3
+
+# Generated manifests and pulled shards: large, and reproducible from the repo
+# with `manifest` / `pull`. Hand corrections are NOT ignored -- those are the
+# one artifact here that cannot be regenerated.
+/full.jsonl
+/local.jsonl
+/segments.jsonl
+/segments.final.jsonl
+/corpus/
