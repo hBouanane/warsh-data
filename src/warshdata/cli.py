@@ -754,6 +754,134 @@ def cmd_explore(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_build_dataset(args: argparse.Namespace) -> int:
+    """Filter, phonemise, join and split the corpus into training files."""
+    from . import dataset as D
+    from .phonemes import PhonemeIndex, phonemize_spans
+
+    manifest = Path(args.manifest)
+    if not manifest.exists():
+        print(f"No manifest at {manifest}", file=sys.stderr)
+        return 1
+    index_path = Path(args.index)
+    if not index_path.exists():
+        print(f"No phoneme index at {index_path}. Build one with:",
+              file=sys.stderr)
+        print(f"  warsh-data phoneme-index -o {index_path}", file=sys.stderr)
+        return 1
+
+    rows = list(_read_jsonl(manifest))
+    print(f"{len(rows)} segments in {manifest}", flush=True)
+    keep = D.filter_rows(rows, args.min_match)
+    print(f"  {len(keep)} with match >= {args.min_match:.2f} "
+          f"({len(keep)/len(rows):.1%})", flush=True)
+
+    index = PhonemeIndex.load(index_path)
+
+    # Every span the build will need, gathered before any work is done: the
+    # same word range recurs across reciters, so de-duplicating first saves
+    # more than the parallelism does.
+    runs = D.join_runs(keep, args.max_seconds, args.max_parts)
+    wanted = set()
+    for row in keep:
+        wanted.add(index.spans_for(row.get("surah_number"),
+                                   row.get("ref_start"), row.get("ref_end")))
+    for run in runs:
+        surah = run[0].get("surah_number")
+        if surah is None or any(r.get("surah_number") != surah for r in run):
+            continue
+        starts = [r.get("ref_start") for r in run]
+        ends = [r.get("ref_end") for r in run]
+        if any(x is None for x in starts + ends):
+            continue
+        wanted.add(index.spans_for(surah, min(starts), max(ends)))
+    wanted.discard(None)
+    print(f"  {len(runs)} join candidates; {len(wanted)} distinct spans to "
+          f"phonemise", flush=True)
+
+    last = [0.0]
+
+    def tick(done, total):
+        now = time.monotonic()
+        if done == 1 or done == total or now - last[0] >= 15:
+            last[0] = now
+            rate = done / max(1e-9, now - started)
+            eta = (total - done) / rate if rate else 0
+            print(f"    {done}/{total} spans  eta {int(eta)//60}m{int(eta)%60:02d}s",
+                  flush=True)
+
+    started = time.monotonic()
+    index.prime(phonemize_spans(wanted, index.riwayah, args.workers, tick))
+    print(f"  phonemised in {time.monotonic()-started:.0f}s", flush=True)
+
+    train_r, val_r, test_r = D.split_by_reciter(
+        keep, args.holdout_count,
+        args.holdout.split(",") if args.holdout else None)
+    print(f"  train: {len(train_r)} reciters   val: {val_r}   test: {test_r}",
+          flush=True)
+
+    splits = []
+    for name, reciters in (("train", train_r), ("val", val_r), ("test", test_r)):
+        subset = [r for r in keep if r.get("reciter_slug") in reciters]
+        # Joins only in training: validation should measure the model on the
+        # clips it will actually meet, not on ones this pipeline invented.
+        joins = args.joins_per_single if name == "train" else 0.0
+        examples = D.build_examples(index, subset, args.max_seconds,
+                                    args.max_parts, joins)
+        splits.append(D.Split(name=name, reciters=list(reciters),
+                              examples=examples))
+
+    out_dir = Path(args.output)
+    written = D.write_splits(splits, out_dir)
+    vocab = D.vocabulary(e for s in splits for e in s.examples)
+    (out_dir / "vocab.json").write_text(
+        json.dumps(vocab, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    print("")
+    for split in splits:
+        joined = sum(1 for e in split.examples if e.joined)
+        print(f"  {split.name:<6}{len(split.examples):>8} examples"
+              f"{split.hours:>8.1f} h   {joined:>7} joined   "
+              f"{len(split.reciters)} reciter(s)")
+    print("")
+    print(f"  vocabulary: {len(vocab)} phonemes -> {out_dir / 'vocab.json'}")
+    for name, path in written.items():
+        print(f"  {name}: {path}")
+    return 0
+
+
+def _read_jsonl(path: Path):
+    with Path(path).open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if line:
+                yield json.loads(line)
+
+
+def cmd_phoneme_index(args: argparse.Namespace) -> int:
+    """Map our word indices onto the phonemiser's, once per surah."""
+    from . import quran
+    from .phonemes import PhonemeIndex
+
+    text = quran.load()
+    index = PhonemeIndex(riwayah=args.riwayah)
+    done = [0]
+
+    def each(n, smap):
+        done[0] += 1
+        if done[0] % 10 == 0 or done[0] == 114:
+            print(f"  {done[0]}/114 surahs", flush=True)
+
+    print(f"Mapping {args.riwayah} ...", flush=True)
+    index.build(text, on_each=each)
+    total = sum(len(m.refs) for m in index.maps.values())
+    gaps = sum(1 for m in index.maps.values() for r in m.refs if not r)
+    path = index.save(Path(args.output))
+    print(f"{total} words, {gaps} unmapped ({gaps/total:.3%})")
+    print(f"Wrote {path}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="warsh-data", description=__doc__)
     parser.add_argument("--version", action="version", version=__version__)
@@ -891,6 +1019,27 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--reciter", help="comma-separated slugs; omit for all")
     p.add_argument("-o", "--output", default="local.jsonl")
     p.set_defaults(func=cmd_local_manifest)
+
+    p = sub.add_parser("phoneme-index", help="map our words to the phonemiser's")
+    p.add_argument("--riwayah", default="warsh")
+    p.add_argument("-o", "--output", default="out/phoneme_index.json")
+    p.set_defaults(func=cmd_phoneme_index)
+
+    p = sub.add_parser("build-dataset",
+                       help="filter, phonemise, join and split for training")
+    p.add_argument("--manifest", default="full.jsonl")
+    p.add_argument("--index", default="out/phoneme_index.json")
+    p.add_argument("--min-match", type=float, default=0.90)
+    p.add_argument("--max-seconds", type=float, default=30.0)
+    p.add_argument("--max-parts", type=int, default=3,
+                   help="most segments to join into one clip")
+    p.add_argument("--joins-per-single", type=float, default=1.0,
+                   help="joined clips per single clip, in training only")
+    p.add_argument("--holdout", help="comma-separated reciters to hold out")
+    p.add_argument("--holdout-count", type=int, default=3)
+    p.add_argument("--workers", type=int, default=8)
+    p.add_argument("-o", "--output", default="out/dataset")
+    p.set_defaults(func=cmd_build_dataset)
 
     p = sub.add_parser("quality", help="per-reciter label fit and waqf fit")
     p.add_argument("manifest", nargs="?", default="full.jsonl",

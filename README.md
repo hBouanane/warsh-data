@@ -288,6 +288,110 @@ what labels are keyed to, so it must not.
 is later re-run with different thresholds and a segment has moved, the correction
 is reported as *drifted* rather than applied blind to audio nobody reviewed.
 
+## Phoneme labels
+
+The corpus labels are Arabic script, which is the wrong target for an acoustic
+model: a third of the marks in the mushaf are not sounds at all — stop signs,
+rub' markers, the Warsh rounded hamza — and the ones that are sounds appear in
+several spellings of the same thing.
+
+[`quranic-phonemizer`](https://github.com/QUD-Technologies/quranic-phonemizer)
+(MIT) turns a span of the Qur'an into IPA for a named riwayah, applying the
+tajweed that changes which sound comes out: ikhfa as `ŋ`, idgham's ghunna as
+`ñ`, tafkheem as `rˤ`, and Warsh's own taqlil as `ɛ:`.
+
+    عَلَّمَ اَ۬لْقُرْءَانَ خَلَقَ اَ۬لِانسَٰنَ
+    ʕ a ll a m a l q u rˤ ʔ a: n  x a l a q a l i ŋ s a: n a
+
+Two properties make it worth the dependency. It takes a **span**, not a
+sentence, and applies pausal form at the end of it — every segment here ends
+where a reciter actually stopped, which is rarely a marked stop sign, so a
+pausal rule keyed to the mushaf's signs would be wrong most of the time. And
+it knows the **khilaf**: 57 permissible Warsh variants, each a named choice.
+
+What it does not encode is madd length. `a:` is `a:` whether held two counts
+or six. That is a duration rather than an identity, and it belongs in a
+separate head later — encoding it by repeating symbols is what taught a
+published model to drop them, since CTC cannot emit two identical tokens
+without a blank between.
+
+### Joining the two texts
+
+The phonemiser carries its own Qur'an, numbered by a different Warsh tradition
+from ours: it begins al-Fatiha at `الحمد` where we count the basmala as 1:1,
+and merges `الم` with `ذلك الكتاب`. Al-Baqarah is 285 verses to our 286. **So
+ayah numbers cannot be used to join them.**
+
+The word sequences agree almost exactly — 6116 of 6117 in al-Baqarah — so the
+join is made on words, aligned once per surah and cached:
+
+```bash
+warsh-data phoneme-index -o out/phoneme_index.json
+```
+
+77,432 words, 16 unmapped: al-Fatiha's basmala, and a handful written joined on
+one side and apart on the other (`وَمَالِيَ`). A gap *inside* a span is
+harmless, since the span brackets it; a gap at either **end** refuses the span,
+because the range would otherwise contract and the label would describe less
+audio than the clip holds.
+
+## Building a training set
+
+```bash
+warsh-data build-dataset --min-match 0.90 --workers 8 -o out/dataset
+```
+
+Four things happen, each because of a way this is usually got wrong:
+
+**Filter on the match.** A segment whose transcript and label disagree badly is
+either misplaced or unreadable, and its label is a lie the model would learn.
+
+**Split by reciter, never by segment.** A random split puts the same voice in
+train and test, so validation measures memorising fifteen voices and says
+nothing about the sixteenth — which is the one the product meets.
+
+**Join consecutive segments.** Every clip ends where a reciter stopped, so a
+model trained on them alone learns that a pause means the end of the audio.
+Joining neighbours puts a pause in the middle, where it promises nothing. Both
+labels are already known, so it costs nothing — and the join is phonemised as
+*one* span, because the reciter paused and carried on: the word before the
+pause keeps its final vowel.
+
+**Drop the unlabelled.** A clip past the recogniser's window was never
+transcribed, so its stored distance of 1.0 is the absence of a measurement
+rather than a bad one.
+
+Spans are de-duplicated before any work: fifteen reciters read the same text,
+so 128,964 segments resolve to 27,527 distinct spans.
+
+## Training
+
+```bash
+python train/train_ctc.py --data out/dataset --repo Haitam03/warsh-v3
+```
+
+CTC, not a transducer or an encoder-decoder. A decoder is a language model,
+and one trained on hundreds of hours of correct Qur'an memorises it — so when
+a reciter says the wrong word it emits the right one and the mistake
+disappears. CTC classifies each frame on its own, which is the whole basis for
+detecting an error the model was never trained on.
+
+The same reasoning applies *inside* the encoder, which is why there is a second
+CTC head partway up (`--early-head-layer`). Deep layers begin to know the text
+and quietly correct what they hear; an early layer has not learned enough to do
+that. Where the two disagree is where a checker should look.
+
+Two augmentations matter more than the rest:
+
+`--scramble` reorders the words in a share of clips, audio and label together.
+Left alone the model predicts the next word from the previous one, which is
+exactly the behaviour that hides a memorisation slip.
+
+The audio chain in `warshdata.augment` — phone mic, codec band-limiting,
+reverb, noise down to 0 dB, speed 0.85–1.25×, and **random leading silence**.
+That last is not an acoustic effect: training clips are cut tightly at the
+waqf and real recordings are not, since people press record and then wait.
+
 ## Tests
 
 ```bash

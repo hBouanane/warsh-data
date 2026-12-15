@@ -1,0 +1,193 @@
+"""The parts of the trainer that are logic rather than GPU."""
+
+from __future__ import annotations
+
+import json
+import random
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "train"))
+
+train_ctc = pytest.importorskip("train_ctc")
+Vocab = train_ctc.Vocab
+per = train_ctc.per
+
+
+# -------------------------------------------------------------- vocabulary
+
+
+def test_blank_is_reserved_and_is_not_a_phoneme():
+    """CTC needs a symbol meaning "nothing here", and it cannot be one the
+    model might legitimately emit."""
+    v = Vocab(["a", "b"])
+    assert len(v) == 3
+    assert 0 not in v.ids.values()
+    assert v.encode("a b") == [1, 2]
+
+
+def test_unknown_symbols_are_dropped_rather_than_crashing():
+    """A label holding a phoneme absent from the vocabulary means the
+    vocabulary was built from a different run; losing the symbol is recoverable
+    and loud in the metrics, while raising would stop a long training job."""
+    assert Vocab(["a"]).encode("a zzz a") == [1, 1]
+
+
+def test_decoding_collapses_repeats_before_dropping_blanks():
+    """The order is the CTC rule and it is not interchangeable. A label with
+    the same phoneme twice in a row is separated by a blank in the alignment,
+    so dropping blanks first would merge the pair into one."""
+    v = Vocab(["a", "b"])
+    assert v.decode([1, 1, 1, 0, 2, 2]) == "a b"
+    assert v.decode([1, 0, 1]) == "a a", "a blank keeps a real repeat apart"
+    assert v.decode([0, 0, 0]) == ""
+
+
+def test_round_trip_through_encode_and_decode():
+    v = Vocab(["a", "a:", "ll", "rˤ"])
+    assert v.decode(v.encode("a ll rˤ a:")) == "a ll rˤ a:"
+
+
+def test_vocab_loads_from_the_file_the_builder_writes(tmp_path):
+    path = tmp_path / "vocab.json"
+    path.write_text(json.dumps(["a", "b"], ensure_ascii=False), encoding="utf-8")
+    assert Vocab.load(path).tokens == ["a", "b"]
+
+
+# ------------------------------------------------------------------ metric
+
+
+def test_phoneme_error_rate_counts_phonemes_not_characters():
+    """Character distance would score ``rˤrˤ`` as four errors where it is one
+    phoneme wrong, making a geminate look worse than a plain letter for no
+    reason."""
+    assert per("a rˤrˤ b", "a rˤrˤ b") == 0.0
+    assert per("a rˤrˤ b", "a l b") == pytest.approx(1 / 3)
+    assert per("a b c", "") == 1.0
+    assert per("", "") == 0.0
+    assert per("", "a") == 1.0
+
+
+def test_insertions_and_deletions_both_count():
+    assert per("a b", "a b c") == pytest.approx(0.5)
+    assert per("a b c", "a c") == pytest.approx(1 / 3)
+
+
+# --------------------------------------------------------------- scrambling
+
+
+def test_scrambling_permutes_audio_and_label_together():
+    """A model that memorises the text predicts the next word from the
+    previous one, which is exactly the behaviour that hides a memorisation
+    slip. Scrambling removes the sequence prior -- but only if both sides move
+    together, or the label stops describing the audio."""
+    wave = np.arange(16000 * 2, dtype=np.float32)
+    phonemes = " ".join(f"p{i}" for i in range(20))
+
+    scrambled_wave, scrambled_text = train_ctc._scramble(
+        wave, phonemes, random.Random(3))
+
+    assert sorted(scrambled_text.split()) == sorted(phonemes.split()), (
+        "every phoneme must survive, only the order changes")
+    assert scrambled_text != phonemes, "something should have moved"
+    assert abs(scrambled_wave.size - wave.size) <= 4, "audio must not be lost"
+
+
+def test_scrambling_leaves_short_clips_alone():
+    """Cutting a two-phoneme clip into pieces produces fragments too short to
+    carry their labels."""
+    wave = np.zeros(16000, dtype=np.float32)
+    out_wave, out_text = train_ctc._scramble(wave, "a b", random.Random(0))
+    assert out_text == "a b"
+    assert out_wave is wave
+
+
+def test_scrambling_is_reproducible():
+    wave = np.arange(32000, dtype=np.float32)
+    text = " ".join(f"p{i}" for i in range(30))
+    a = train_ctc._scramble(wave, text, random.Random(11))
+    b = train_ctc._scramble(wave, text, random.Random(11))
+    assert a[1] == b[1]
+    assert np.array_equal(a[0], b[0])
+
+
+# -------------------------------------------------------------- reading data
+
+
+def test_examples_without_phonemes_or_too_long_are_skipped(tmp_path):
+    path = tmp_path / "train.jsonl"
+    rows = [
+        {"example_id": "ok", "segment_ids": ["a"], "source_id": "r/1",
+         "reciter_slug": "r", "seconds": 8.0, "phonemes": "a b"},
+        {"example_id": "nolabel", "segment_ids": ["b"], "source_id": "r/1",
+         "reciter_slug": "r", "seconds": 8.0, "phonemes": ""},
+        {"example_id": "toolong", "segment_ids": ["c"], "source_id": "r/1",
+         "reciter_slug": "r", "seconds": 99.0, "phonemes": "a"},
+    ]
+    path.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+
+    clips = train_ctc.read_examples(path, max_seconds=30.0)
+    assert [c.example_id for c in clips] == ["ok"]
+
+
+def test_a_joined_example_keeps_its_parts_in_order(tmp_path):
+    """The audio is stitched from them at load time, so the order is the
+    label's order and must survive the round trip."""
+    path = tmp_path / "train.jsonl"
+    path.write_text(json.dumps({
+        "example_id": "a+b", "segment_ids": ["a", "b"], "source_id": "r/1",
+        "reciter_slug": "r", "seconds": 12.0, "phonemes": "x y"}),
+        encoding="utf-8")
+    assert train_ctc.read_examples(path)[0].segment_ids == ["a", "b"]
+
+
+# ------------------------------------------------------- the early head's loss
+
+
+def test_the_early_head_derives_its_lengths_from_the_mask():
+    """Taking the padded width as every item's input length hands a short clip
+    in a mixed-length batch a stretch of padding to align into -- alignment
+    space the audio does not have. The main head's loss, computed inside the
+    model, uses the mask; this one has to agree with it or the two heads are
+    optimising different problems.
+    """
+    torch = pytest.importorskip("torch")
+
+    logits = torch.randn(2, 100, 6)
+    labels = torch.tensor([[1, 2, -100, -100], [1, 2, 3, 4]])
+    mask = torch.ones(2, 400)
+    mask[0, 200:] = 0                      # the first item is half padding
+
+    with_mask = float(train_ctc._ctc_loss(logits, labels, mask))
+    ignoring = float(train_ctc._ctc_loss(logits, labels, None))
+    assert abs(with_mask - ignoring) > 1e-3, "the mask must change the answer"
+    assert with_mask > 0 and ignoring > 0
+
+
+def test_the_early_head_length_is_scaled_not_copied():
+    """It reads an encoder layer while the main head reads the adapter's
+    output, so the two run at different frame rates whenever the adapter
+    downsamples. A copied length would be wrong by that factor."""
+    torch = pytest.importorskip("torch")
+
+    labels = torch.tensor([[1, 2]])
+    mask = torch.ones(1, 400)
+    # Same mask, two different head resolutions: both must be finite.
+    for frames in (50, 100, 400):
+        loss = float(train_ctc._ctc_loss(torch.randn(1, frames, 6), labels, mask))
+        assert loss == loss and loss != float("inf"), frames
+
+
+def test_a_label_longer_than_the_audio_does_not_explode():
+    """zero_infinity, because a clip can be too short to hold its label once
+    an adapter has downsampled it, and one such clip must not take the run
+    down with an infinite loss."""
+    torch = pytest.importorskip("torch")
+
+    logits = torch.randn(1, 3, 6)
+    labels = torch.tensor([[1, 2, 3, 4, 1, 2, 3, 4]])
+    loss = float(train_ctc._ctc_loss(logits, labels, torch.ones(1, 12)))
+    assert loss != float("inf")

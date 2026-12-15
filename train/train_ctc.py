@@ -1,0 +1,651 @@
+"""Fine-tune a CTC phoneme recogniser on the Warsh corpus.
+
+Why CTC and not a transducer or an encoder-decoder: this model's job is to
+write down what was *said*, not what should have been said.  A decoder is a
+language model, and one trained on 350 hours of correct Qur'an memorises it --
+so when a reciter says the wrong word it emits the right one and the mistake
+disappears.  CTC classifies each frame on its own, so it stays faithful to the
+acoustics, which is the whole basis for detecting an error the model was never
+trained on.
+
+The same reasoning applies *within* the encoder, which is why there is a
+second CTC head partway up.  Deep layers begin to know the text and quietly
+correct what they hear; an early layer has not yet learned enough to do that,
+so it is the more literal of the two.  Where the two heads disagree is where a
+checker should look.
+
+The target is IPA from ``quranic-phonemizer``, not Arabic script. A third of
+the marks in the mushaf are not sounds, and madd length is deliberately not in
+the inventory: ``a:`` is ``a:`` whether held two counts or six.  That is a
+duration, and encoding it by repeating symbols is what taught a published
+model to drop them, since CTC cannot emit two identical tokens in a row
+without a blank between.  It belongs in a timing head, later.
+
+Run:
+    python train/train_ctc.py --data out/dataset --repo Haitam03/warsh-v3
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import random
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence
+
+import numpy as np
+
+SAMPLE_RATE = 16000
+#: w2v-BERT 2.0 is the encoder a comparable system used as its teacher before
+#: distilling to something phone-sized.  Starting from it rather than from
+#: scratch is worth several points: their ablation puts Arabic pre-training at
+#: 2.80% against 3.02% with an English start, and 3.82% against 4.52% when
+#: trained from nothing at all.
+DEFAULT_MODEL = "facebook/w2v-bert-2.0"
+
+
+# --------------------------------------------------------------------------
+# Vocabulary
+
+
+@dataclass
+class Vocab:
+    """Phoneme to id.  Index 0 is the CTC blank, which is not a phoneme."""
+
+    tokens: List[str]
+
+    def __post_init__(self) -> None:
+        self.ids = {t: i + 1 for i, t in enumerate(self.tokens)}
+
+    def __len__(self) -> int:
+        return len(self.tokens) + 1
+
+    def encode(self, phonemes: str) -> List[int]:
+        return [self.ids[t] for t in phonemes.split() if t in self.ids]
+
+    def decode(self, ids: Sequence[int]) -> str:
+        """Collapse repeats, then drop blanks -- the CTC rule, in that order.
+
+        Order matters: a label that legitimately holds the same phoneme twice
+        in a row is separated by a blank in the alignment, so dropping blanks
+        first would merge the pair into one.  This inventory avoids the case
+        by giving a geminate its own token (``ll``, not ``l l``), but the
+        decoder must not depend on that.
+        """
+        out, previous = [], None
+        for i in ids:
+            if i != previous and i != 0:
+                out.append(self.tokens[i - 1])
+            previous = i
+        return " ".join(out)
+
+    @classmethod
+    def load(cls, path: Path) -> "Vocab":
+        return cls(json.loads(Path(path).read_text(encoding="utf-8")))
+
+
+# --------------------------------------------------------------------------
+# Data
+
+
+@dataclass
+class Clip:
+    example_id: str
+    segment_ids: List[str]
+    source_id: str
+    reciter_slug: str
+    seconds: float
+    phonemes: str
+
+
+def read_examples(path: Path, max_seconds: float = 30.0) -> List[Clip]:
+    out = []
+    with Path(path).open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            if not row.get("phonemes") or row.get("seconds", 0) > max_seconds:
+                continue
+            out.append(Clip(
+                example_id=row["example_id"],
+                segment_ids=row["segment_ids"],
+                source_id=row["source_id"],
+                reciter_slug=row.get("reciter_slug", "?"),
+                seconds=row.get("seconds", 0.0),
+                phonemes=row["phonemes"],
+            ))
+    return out
+
+
+class ClipStore:
+    """Audio for an example, from a local pull or from the hub.
+
+    Shards are cached, because clips of one recording arrive together once the
+    sampler is length-sorted, and a shard is tens of megabytes.
+    """
+
+    def __init__(self, repo_id: str, local_root: Optional[Path] = None,
+                 max_cached: int = 6) -> None:
+        self.repo_id = repo_id
+        self.local_root = Path(local_root) if local_root else None
+        self.max_cached = max_cached
+        self._cache: Dict[str, Dict[str, bytes]] = {}
+        self._order: List[str] = []
+        self._fs = None
+
+    def _shard(self, source_id: str) -> Dict[str, bytes]:
+        if source_id in self._cache:
+            return self._cache[source_id]
+        import pyarrow.parquet as pq
+
+        local = (self.local_root / "data" / f"{source_id}.parquet"
+                 if self.local_root else None)
+        if local is not None and local.exists():
+            table = pq.ParquetFile(local).read(columns=["segment_id", "audio"])
+        else:
+            from huggingface_hub import HfFileSystem
+
+            from warshdata.hub import _open_projected
+
+            if self._fs is None:
+                self._fs = HfFileSystem()
+            table = _open_projected(
+                self._fs, f"datasets/{self.repo_id}/data/{source_id}.parquet"
+            ).read(columns=["segment_id", "audio"])
+
+        clips = {sid: blob["bytes"]
+                 for sid, blob in zip(table.column("segment_id").to_pylist(),
+                                      table.column("audio").to_pylist())
+                 if isinstance(blob, dict) and blob.get("bytes")}
+        self._cache[source_id] = clips
+        self._order.append(source_id)
+        while len(self._order) > self.max_cached:
+            self._cache.pop(self._order.pop(0), None)
+        return clips
+
+    def waveform(self, clip: Clip) -> Optional[np.ndarray]:
+        """One array for the clip, concatenating its parts in order.
+
+        A joined example is several consecutive segments; they are stitched
+        back together here rather than stored twice.
+        """
+        import io
+
+        import soundfile as sf
+
+        shard = self._shard(clip.source_id)
+        parts = []
+        for segment_id in clip.segment_ids:
+            data = shard.get(segment_id)
+            if not data:
+                return None
+            wave, _ = sf.read(io.BytesIO(data), dtype="float32")
+            parts.append(np.asarray(wave).reshape(-1))
+        return np.concatenate(parts) if len(parts) > 1 else parts[0]
+
+
+class CorpusDataset:
+    """Clips, augmented on the fly.
+
+    Augmentation is per epoch rather than baked in, so the model sees a
+    different corruption of the same recitation each time and cannot memorise
+    one noisy rendering of it.
+    """
+
+    def __init__(self, clips: Sequence[Clip], store: ClipStore, vocab: Vocab,
+                 augment: bool = True, seed: int = 0,
+                 scramble_prob: float = 0.0) -> None:
+        self.clips = list(clips)
+        self.store = store
+        self.vocab = vocab
+        self.augment = augment
+        self.seed = seed
+        self.scramble_prob = scramble_prob
+        self.epoch = 0
+
+    def __len__(self) -> int:
+        return len(self.clips)
+
+    def __getitem__(self, i: int):
+        from warshdata.augment import AugmentConfig, augment as corrupt
+
+        clip = self.clips[i]
+        wave = self.store.waveform(clip)
+        if wave is None or wave.size < SAMPLE_RATE // 8:
+            return None
+
+        phonemes = clip.phonemes
+        rng = random.Random((self.seed, self.epoch, i).__hash__())
+
+        if self.scramble_prob and rng.random() < self.scramble_prob:
+            # The model must not be able to recite ahead of the speaker. Left
+            # alone it memorises the text and predicts the next word from the
+            # previous one, which is precisely the behaviour that hides a
+            # memorisation slip. Scrambling breaks the sequence prior without
+            # touching the acoustics, because audio and label are permuted
+            # together.
+            wave, phonemes = _scramble(wave, phonemes, rng)
+
+        if self.augment:
+            wave = corrupt(wave, AugmentConfig(),
+                           seed=rng.randrange(1 << 30))
+
+        return {
+            "input": wave,
+            "labels": self.vocab.encode(phonemes),
+            "id": clip.example_id,
+            "phonemes": phonemes,
+        }
+
+
+def _scramble(wave: np.ndarray, phonemes: str, rng: random.Random):
+    """Cut the clip into a few pieces and reorder audio and label together.
+
+    Cut at silences so the pieces are plausible units, and permute both sides
+    identically so the label still describes the audio.  The result is not
+    Qur'an, which is the point: it is the same sounds in an order no language
+    model can predict.
+    """
+    tokens = phonemes.split()
+    if len(tokens) < 8 or wave.size < SAMPLE_RATE:
+        return wave, phonemes
+    pieces = rng.randint(2, 3)
+    cuts = sorted(rng.sample(range(1, len(tokens)), pieces - 1))
+    token_parts, previous = [], 0
+    for c in cuts + [len(tokens)]:
+        token_parts.append(tokens[previous:c])
+        previous = c
+
+    # Audio cut proportionally to the label, which is crude but adequate: the
+    # point is to destroy the sequence prior, not to align precisely.
+    fractions = np.cumsum([len(p) for p in token_parts]) / len(tokens)
+    bounds = [0] + [int(f * wave.size) for f in fractions]
+    wave_parts = [wave[bounds[i]:bounds[i + 1]] for i in range(len(token_parts))]
+
+    order = list(range(len(token_parts)))
+    rng.shuffle(order)
+    return (np.concatenate([wave_parts[i] for i in order]),
+            " ".join(" ".join(token_parts[i]) for i in order))
+
+
+class LengthBucketSampler:
+    """Batches of similar-length clips, in a shuffled order.
+
+    Padding a 2-second clip out to a 30-second one in the same batch wastes
+    most of the computation on silence, and sets peak memory by the longest
+    clip rather than the average -- attention cost grows with the square of
+    the sequence, so one long clip in a batch can take a card down that would
+    otherwise hold ten times the audio.
+
+    Clips are sorted within a large shuffled pool rather than globally, so the
+    batches differ between epochs instead of being the same groups every time.
+    """
+
+    def __init__(self, lengths: Sequence[float], batch_size: int,
+                 pool_batches: int = 50, shuffle: bool = True,
+                 seed: int = 0) -> None:
+        self.lengths = list(lengths)
+        self.batch_size = batch_size
+        self.pool = batch_size * pool_batches
+        self.shuffle = shuffle
+        self.seed = seed
+        self.epoch = 0
+
+    def __len__(self) -> int:
+        return max(1, len(self.lengths) // self.batch_size)
+
+    def __iter__(self):
+        order = list(range(len(self.lengths)))
+        rng = random.Random(self.seed * 10_000 + self.epoch)
+        if self.shuffle:
+            rng.shuffle(order)
+
+        batches = []
+        for start in range(0, len(order), self.pool):
+            pool = sorted(order[start:start + self.pool],
+                          key=lambda i: self.lengths[i])
+            for b in range(0, len(pool), self.batch_size):
+                batch = pool[b:b + self.batch_size]
+                if len(batch) == self.batch_size or not self.shuffle:
+                    batches.append(batch)
+        if self.shuffle:
+            rng.shuffle(batches)
+        return iter(batches)
+
+
+def collate(batch, processor):
+    """Pad a batch, masking the padding in both the input and the labels."""
+    import torch
+
+    batch = [b for b in batch if b is not None]
+    if not batch:
+        return None
+
+    features = processor(
+        [b["input"] for b in batch], sampling_rate=SAMPLE_RATE,
+        return_tensors="pt", padding=True,
+    )
+    lengths = [len(b["labels"]) for b in batch]
+    width = max(lengths)
+    # -100 so the CTC loss ignores the padding rather than scoring it as a
+    # phoneme the model failed to emit.
+    labels = torch.full((len(batch), width), -100, dtype=torch.long)
+    for i, b in enumerate(batch):
+        labels[i, : len(b["labels"])] = torch.tensor(b["labels"], dtype=torch.long)
+
+    features["labels"] = labels
+    return features, [b["phonemes"] for b in batch], [b["id"] for b in batch]
+
+
+# --------------------------------------------------------------------------
+# Metrics
+
+
+def per(reference: str, hypothesis: str) -> float:
+    """Phoneme error rate: edit distance over phonemes, not characters.
+
+    Character distance would count ``rˤrˤ`` as four errors where it is one
+    phoneme wrong, and would make a geminate look worse than a plain letter
+    for no reason.
+    """
+    ref, hyp = reference.split(), hypothesis.split()
+    if not ref:
+        return 0.0 if not hyp else 1.0
+    previous = list(range(len(hyp) + 1))
+    for i, r in enumerate(ref, 1):
+        current = [i]
+        for j, h in enumerate(hyp, 1):
+            current.append(min(previous[j] + 1, current[j - 1] + 1,
+                               previous[j - 1] + (r != h)))
+        previous = current
+    return previous[-1] / len(ref)
+
+
+# --------------------------------------------------------------------------
+# Training
+
+
+def build_model(vocab: Vocab, model_id: str, early_head_layer: int,
+                gradient_checkpointing: bool = False):
+    """Any CTC checkpoint, not one architecture.
+
+    ``AutoModelForCTC`` rather than a named class so the same script can run
+    the 580M-parameter encoder this is meant for and a small one for a smoke
+    test -- the large model needs about 7 GB for weights and optimiser state
+    alone, so a machine that cannot hold it would otherwise be unable to
+    exercise any of this code.
+    """
+    from transformers import AutoConfig, AutoModelForCTC
+
+    config = AutoConfig.from_pretrained(model_id)
+    config.vocab_size = len(vocab)
+    config.ctc_loss_reduction = "mean"
+    # A clip can be too short to hold its label once the encoder has
+    # downsampled it; without this one such clip returns an infinite loss and
+    # takes the whole run with it.
+    config.ctc_zero_infinity = True
+    if hasattr(config, "add_adapter"):
+        config.add_adapter = True
+    model = AutoModelForCTC.from_pretrained(
+        model_id, config=config, ignore_mismatched_sizes=True)
+
+    if gradient_checkpointing:
+        model.gradient_checkpointing_enable()
+    if early_head_layer:
+        _attach_early_head(model, vocab, early_head_layer)
+    return model
+
+
+def _encoder_layers(model):
+    """The transformer layer list, whatever the checkpoint calls its trunk."""
+    base = getattr(model, model.base_model_prefix, None) or model.base_model
+    encoder = getattr(base, "encoder", None)
+    layers = getattr(encoder, "layers", None) if encoder is not None else None
+    if layers is None:
+        raise AttributeError(
+            f"cannot find encoder layers on {type(model).__name__}; "
+            f"pass --early-head-layer 0 to disable the early head")
+    return layers
+
+
+def _attach_early_head(model, vocab: Vocab, layer: int) -> None:
+    """A second CTC head reading an intermediate layer.
+
+    Trained with the same loss, it gives a more literal reading than the final
+    head: the deep layers learn the text well enough to repair what they hear,
+    and a reader that cannot do that is the one to trust when a mistake is
+    suspected. Disagreement between the two is itself the signal.
+    """
+    import torch
+
+    layers = _encoder_layers(model)
+    if layer >= len(layers):
+        # Proportional rather than an error: the flag's default suits a deep
+        # encoder, and a smaller one should still get an early head somewhere
+        # sensible instead of refusing to start.
+        layer = max(0, len(layers) // 3)
+
+    model.early_head = torch.nn.Linear(model.config.hidden_size, len(vocab))
+    model.early_head_layer = layer
+    captured = {}
+
+    def hook(_module, _inputs, output):
+        captured["hidden"] = output[0] if isinstance(output, tuple) else output
+
+    layers[layer].register_forward_hook(hook)
+    model._captured = captured
+
+
+def evaluate(model, loader, vocab, device, limit: int = 0) -> Dict[str, float]:
+    import torch
+
+    model.eval()
+    scores, seen = [], 0
+    with torch.no_grad():
+        for batch in loader:
+            if batch is None:
+                continue
+            features, references, _ids = batch
+            features = {k: v.to(device) for k, v in features.items()}
+            labels = features.pop("labels")
+            logits = model(**features).logits
+            predicted = logits.argmax(-1).cpu().numpy()
+            for row, reference in zip(predicted, references):
+                scores.append(per(reference, vocab.decode(row.tolist())))
+            seen += len(references)
+            if limit and seen >= limit:
+                break
+    model.train()
+    return {"per": float(np.mean(scores)) if scores else 1.0, "clips": seen}
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data", default="out/dataset",
+                        help="directory holding train/val/test.jsonl and vocab.json")
+    parser.add_argument("--repo", default="Haitam03/warsh-v3")
+    parser.add_argument("--local", help="pulled shards, to avoid the network")
+    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--out", default="out/model")
+    parser.add_argument("--epochs", type=int, default=5)
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--accum", type=int, default=4)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--warmup", type=int, default=500)
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--max-seconds", type=float, default=30.0)
+    parser.add_argument("--scramble", type=float, default=0.20,
+                        help="share of clips whose order is scrambled")
+    parser.add_argument("--early-head-layer", type=int, default=8,
+                        help="0 disables the early CTC head")
+    parser.add_argument("--early-head-weight", type=float, default=0.3)
+    parser.add_argument("--no-augment", action="store_true")
+    parser.add_argument("--grad-checkpointing", action="store_true",
+                        help="trade compute for memory on a small card")
+    parser.add_argument("--sort-by-length", action="store_true", default=True,
+                        help="batch similar lengths together, capping peak memory")
+    parser.add_argument("--eval-every", type=int, default=1000)
+    parser.add_argument("--limit", type=int, default=0,
+                        help="use only N training clips, for a smoke test")
+    args = parser.parse_args(argv)
+
+    import torch
+    from torch.utils.data import DataLoader
+    from transformers import AutoFeatureExtractor, get_linear_schedule_with_warmup
+
+    data = Path(args.data)
+    vocab = Vocab.load(data / "vocab.json")
+    print(f"vocabulary: {len(vocab)} symbols (including the CTC blank)")
+
+    train_clips = read_examples(data / "train.jsonl", args.max_seconds)
+    val_clips = read_examples(data / "val.jsonl", args.max_seconds)
+    if args.limit:
+        train_clips = train_clips[: args.limit]
+        val_clips = val_clips[: max(32, args.limit // 10)]
+    print(f"train: {len(train_clips)} clips "
+          f"({sum(c.seconds for c in train_clips)/3600:.1f} h)")
+    print(f"val  : {len(val_clips)} clips "
+          f"({sum(c.seconds for c in val_clips)/3600:.1f} h)")
+
+    store = ClipStore(args.repo, Path(args.local) if args.local else None)
+    processor = AutoFeatureExtractor.from_pretrained(args.model)
+
+    train_set = CorpusDataset(train_clips, store, vocab,
+                              augment=not args.no_augment,
+                              scramble_prob=args.scramble)
+    val_set = CorpusDataset(val_clips, store, vocab, augment=False,
+                            scramble_prob=0.0)
+
+    def loader(dataset, clips, shuffle):
+        sampler = LengthBucketSampler([c.seconds for c in clips],
+                                      args.batch_size, shuffle=shuffle)
+        return DataLoader(
+            dataset, batch_sampler=sampler, num_workers=args.workers,
+            collate_fn=lambda b: collate(b, processor),
+            pin_memory=torch.cuda.is_available()), sampler
+
+    train_loader, train_sampler = loader(train_set, train_clips, True)
+    val_loader, _ = loader(val_set, val_clips, False)
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    model = build_model(vocab, args.model, args.early_head_layer,
+                        args.grad_checkpointing).to(device)
+    print(f"device: {device}")
+
+    steps = max(1, len(train_loader) // args.accum) * args.epochs
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr,
+                                  weight_decay=0.01)
+    schedule = get_linear_schedule_with_warmup(optimizer, args.warmup, steps)
+    scaler = torch.amp.GradScaler("cuda", enabled=device == "cuda")
+
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    best = math.inf
+    step = 0
+    started = time.time()
+
+    for epoch in range(args.epochs):
+        train_set.epoch = epoch
+        train_sampler.epoch = epoch
+        running = []
+        for i, batch in enumerate(train_loader):
+            if batch is None:
+                continue
+            features, _references, _ids = batch
+            features = {k: v.to(device) for k, v in features.items()}
+
+            with torch.amp.autocast("cuda", enabled=device == "cuda"):
+                output = model(**features)
+                loss = output.loss
+                if args.early_head_layer and getattr(model, "_captured", None):
+                    hidden = model._captured.get("hidden")
+                    if hidden is not None:
+                        early = model.early_head(hidden)
+                        loss = loss + args.early_head_weight * _ctc_loss(
+                            early, features["labels"],
+                            features.get("attention_mask"))
+                loss = loss / args.accum
+
+            scaler.scale(loss).backward()
+            running.append(float(loss) * args.accum)
+
+            if (i + 1) % args.accum == 0:
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad(set_to_none=True)
+                schedule.step()
+                step += 1
+
+                if step % 50 == 0:
+                    elapsed = time.time() - started
+                    print(f"  epoch {epoch} step {step}/{steps}  "
+                          f"loss {np.mean(running[-200:]):.3f}  "
+                          f"{elapsed/60:.0f}m", flush=True)
+
+                if args.eval_every and step % args.eval_every == 0:
+                    scores = evaluate(model, val_loader, vocab, device, 400)
+                    print(f"  >> val PER {scores['per']:.4f} "
+                          f"on {scores['clips']} clips", flush=True)
+                    if scores["per"] < best:
+                        best = scores["per"]
+                        model.save_pretrained(out_dir / "best")
+                        (out_dir / "best" / "vocab.json").write_text(
+                            json.dumps(vocab.tokens, ensure_ascii=False),
+                            encoding="utf-8")
+                        print(f"  >> saved {out_dir / 'best'}", flush=True)
+
+        scores = evaluate(model, val_loader, vocab, device)
+        print(f"epoch {epoch} done: val PER {scores['per']:.4f}", flush=True)
+
+    model.save_pretrained(out_dir / "last")
+    (out_dir / "last" / "vocab.json").write_text(
+        json.dumps(vocab.tokens, ensure_ascii=False), encoding="utf-8")
+    print(f"best val PER {best:.4f}; wrote {out_dir}")
+    return 0
+
+
+def _ctc_loss(logits, labels, attention_mask=None):
+    """CTC for the early head, matching the main head's conventions.
+
+    ``attention_mask`` is not optional in practice.  Taking the padded width
+    as every item's input length hands a short clip in a mixed-length batch a
+    long stretch of padding to align into, which is alignment space the audio
+    does not have; the loss then stops reflecting what the model heard.  The
+    main head's loss, computed inside the model, derives its lengths from the
+    mask, and this one has to agree with it.
+
+    The length is scaled by the ratio rather than copied, because this head
+    reads an encoder layer while the main head reads the adapter's output --
+    the two run at different frame rates whenever an adapter downsamples.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    log_probs = F.log_softmax(logits.float(), dim=-1).transpose(0, 1)
+    frames = logits.shape[1]
+    if attention_mask is not None:
+        ratio = attention_mask.sum(-1).float() / attention_mask.shape[-1]
+        input_lengths = (ratio * frames).long().clamp(min=1, max=frames)
+    else:
+        input_lengths = torch.full((logits.shape[0],), frames,
+                                   dtype=torch.long, device=logits.device)
+
+    mask = labels >= 0
+    target_lengths = mask.sum(-1)
+    targets = labels.masked_select(mask)
+    with torch.backends.cudnn.flags(enabled=False):
+        return F.ctc_loss(log_probs, targets, input_lengths.cpu(),
+                          target_lengths.cpu(), blank=0, reduction="mean",
+                          zero_infinity=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

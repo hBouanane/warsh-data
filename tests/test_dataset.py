@@ -1,0 +1,199 @@
+"""Turning the corpus into training splits."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from warshdata import dataset as D
+
+
+def row(segment_id, reciter="r", source="r/001", index=0, seconds=8.0,
+        distance=0.02, surah=55, start=0, end=5, asr="قل", label="قُلْ"):
+    return {
+        "segment_id": segment_id, "reciter_slug": reciter, "source_id": source,
+        "index": index, "duration_seconds": seconds, "align_distance": distance,
+        "surah_number": surah, "ref_start": start, "ref_end": end,
+        "asr": asr, "label": label,
+    }
+
+
+class FakeIndex:
+    """Phonemes as a readable stand-in for the word range asked for."""
+
+    def __init__(self, missing=()):
+        self.missing = set(missing)
+        self.asked = []
+
+    def phonemes(self, surah, start, end):
+        self.asked.append((surah, start, end))
+        if (surah, start, end) in self.missing:
+            return None
+        return " ".join(f"w{i}" for i in range(start, end))
+
+
+# --------------------------------------------------------------------- filter
+
+
+def test_a_row_needs_both_texts_to_be_scored():
+    """A row with a transcript and no label was never compared -- the stored
+    1.0 is the aligner scoring an empty side, not a bad match. Admitting it
+    would put the corpus's worst-looking rows into training."""
+    assert D.usable(row("a", distance=0.02))
+    assert not D.usable(row("a", distance=0.02, label=None))
+    assert not D.usable(row("a", distance=0.02, asr=None))
+    assert not D.usable({**row("a"), "align_distance": None})
+
+
+def test_filter_keeps_only_good_matches():
+    rows = [row("a", distance=0.02), row("b", distance=0.5), row("c", distance=0.09)]
+    kept = [r["segment_id"] for r in D.filter_rows(rows, min_match=0.90)]
+    assert kept == ["a", "c"]
+
+
+# ---------------------------------------------------------------------- split
+
+
+def test_the_split_holds_out_whole_reciters():
+    """The failure this guards against: a random split puts the same voice in
+    train and test, so validation measures memorising fifteen voices and says
+    nothing about the sixteenth -- which is the one the product meets."""
+    rows = []
+    for n, slug in enumerate(["a", "b", "c", "d", "e", "f"]):
+        rows += [row(f"{slug}{i}", reciter=slug) for i in range((6 - n) * 10)]
+
+    train, val, test = D.split_by_reciter(rows, n_holdout=3)
+    assert not (set(train) & set(val)), "a reciter cannot be in two splits"
+    assert not (set(train) & set(test))
+    assert not (set(val) & set(test))
+    assert len(val) + len(test) == 3
+    assert set(train) | set(val) | set(test) == {"a", "b", "c", "d", "e", "f"}
+
+
+def test_the_split_is_the_same_on_a_second_run():
+    """Two experiments are not comparable if the holdout moved between them."""
+    rows = [row(f"{s}{i}", reciter=s) for s in "abcdef" for i in range(7)]
+    assert D.split_by_reciter(rows, 3) == D.split_by_reciter(rows, 3)
+
+
+def test_an_explicit_holdout_is_honoured_and_unknown_names_ignored():
+    rows = [row(f"{s}{i}", reciter=s) for s in "abcd" for i in range(5)]
+    train, val, test = D.split_by_reciter(rows, holdout=["b", "nobody"])
+    assert "b" in set(val) | set(test)
+    assert "nobody" not in set(val) | set(test) | set(train)
+
+
+def test_the_largest_reciters_stay_in_training():
+    """The holdout should cost the least data it can."""
+    rows = ([row(f"big{i}", reciter="big") for i in range(100)]
+            + [row(f"{s}{i}", reciter=s) for s in "cde" for i in range(10)])
+    train, val, test = D.split_by_reciter(rows, n_holdout=2)
+    assert "big" in train
+
+
+# ----------------------------------------------------------------------- join
+
+
+def test_joins_only_span_consecutive_segments_of_one_recording():
+    """A join is meant to put a real pause inside a clip. Stitching
+    non-adjacent audio would invent a transition nobody recited."""
+    rows = [row("a0", index=0, source="r/001"),
+            row("a1", index=1, source="r/001"),
+            row("a3", index=3, source="r/001"),      # gap at 2
+            row("b0", index=0, source="r/002")]
+    runs = D.join_runs(rows, max_seconds=30, max_parts=3)
+    ids = [[r["segment_id"] for r in run] for run in runs]
+    assert ["a0", "a1"] in ids
+    assert not any("a3" in run and "a1" in run for run in ids), "gap not bridged"
+    assert not any({"a0", "b0"} <= set(run) for run in ids), "crossed recordings"
+
+
+def test_joins_respect_the_window():
+    rows = [row(f"a{i}", index=i, seconds=12.0) for i in range(4)]
+    runs = D.join_runs(rows, max_seconds=30, max_parts=4)
+    assert all(sum(r["duration_seconds"] for r in run) <= 30 for run in runs)
+    assert max(len(run) for run in runs) == 2, "a third 12 s part would overflow"
+
+
+def test_a_run_never_has_fewer_than_two_parts():
+    rows = [row(f"a{i}", index=i) for i in range(3)]
+    assert all(len(run) >= 2 for run in D.join_runs(rows))
+
+
+# ------------------------------------------------------------------- examples
+
+
+def test_single_examples_carry_the_phonemes_of_their_own_span():
+    index = FakeIndex()
+    rows = [row("a", start=3, end=6)]
+    examples = D.build_examples(index, rows, joins_per_single=0)
+    assert len(examples) == 1
+    assert examples[0].phonemes == "w3 w4 w5"
+    assert not examples[0].joined
+
+
+def test_a_joined_example_is_phonemised_as_one_span_not_two():
+    """The join is not a stop. The reciter paused and carried on, so the word
+    before the pause keeps its final vowel; phonemising the halves separately
+    would put a pausal ending in the middle of the clip, which is the very
+    thing these joins exist to train away."""
+    index = FakeIndex()
+    rows = [row("a0", index=0, start=0, end=4, seconds=5.0),
+            row("a1", index=1, start=4, end=8, seconds=6.0)]
+    examples = D.build_examples(index, rows, joins_per_single=5)
+    joined = [e for e in examples if e.joined]
+    assert joined, "a join should have been made"
+
+    assert (55, 0, 8) in index.asked, "one span across both parts"
+    assert joined[0].phonemes == "w0 w1 w2 w3 w4 w5 w6 w7"
+    assert joined[0].seconds == 11.0
+    assert joined[0].inner_pauses == [5.0], "the pause sits where part one ended"
+
+
+def test_rows_the_index_cannot_place_are_dropped_not_mislabelled():
+    index = FakeIndex(missing={(55, 0, 5)})
+    assert D.build_examples(index, [row("a")], joins_per_single=0) == []
+
+
+def test_joins_are_capped_relative_to_singles():
+    """Uncapped, the joins outnumber the singles several times over and the
+    corpus tilts to long clips with pauses in them -- the opposite imbalance
+    to the one being corrected."""
+    index = FakeIndex()
+    rows = [row(f"a{i}", index=i, start=i, end=i + 1, seconds=2.0)
+            for i in range(40)]
+    examples = D.build_examples(index, rows, joins_per_single=0.5)
+    singles = sum(1 for e in examples if not e.joined)
+    joined = sum(1 for e in examples if e.joined)
+    assert joined <= singles * 0.5 + 1
+
+
+def test_a_run_crossing_a_surah_is_refused():
+    """ref_start and ref_end index into one surah, so a span across two is
+    meaningless -- min/max over them would name a range in neither."""
+    index = FakeIndex()
+    rows = [row("a0", index=0, surah=55, start=348, end=351),
+            row("a1", index=1, surah=56, start=0, end=4)]
+    examples = D.build_examples(index, rows, joins_per_single=5)
+    assert all(not e.joined for e in examples)
+
+
+# ----------------------------------------------------------------------- misc
+
+
+def test_vocabulary_is_the_sorted_set_of_phonemes_seen():
+    examples = [D.Example("a", ["a"], "r/1", "r", 55, 1.0, "b a: ll"),
+                D.Example("b", ["b"], "r/1", "r", 55, 1.0, "a: q")]
+    assert D.vocabulary(examples) == ["a:", "b", "ll", "q"]
+
+
+def test_splits_round_trip_through_disk(tmp_path):
+    split = D.Split("train", ["r"], [D.Example("a", ["a"], "r/1", "r", 55,
+                                               8.0, "b a:", 0, 5, [2.0])])
+    written = D.write_splits([split], tmp_path)
+    rows = [json.loads(l) for l in written["train"].read_text(
+        encoding="utf-8").splitlines()]
+    assert rows[0]["phonemes"] == "b a:"
+    assert rows[0]["inner_pauses"] == [2.0]
+    assert rows[0]["segment_ids"] == ["a"]
