@@ -39,15 +39,27 @@ TRAIN_ARGS="$(meta train-args)"
 : "${DATASET_REPO:=Haitam03/warsh-phonemes}"
 : "${MODEL_REPO:=Haitam03/warsh-ctc-v1}"
 
-# The data disk is formatted once, on the first boot, and only mounted after.
-# Reformatting on a later boot would throw away every checkpoint.
-if ! blkid /dev/disk/by-id/google-work >/dev/null 2>&1; then
-  mkfs.ext4 -F -m 0 -E lazy_itable_init=0,lazy_journal_init=0,discard \
-    /dev/disk/by-id/google-work
+# A separate data disk is optional. It earns its keep on a preemptible
+# instance, where the VM can be destroyed; on an on-demand one, STOP keeps the
+# boot disk and the Hub holds the best checkpoint anyway, so attaching a
+# second disk is cost without benefit. Use it if it is there, fall back to the
+# boot disk if it is not.
+if [ -e /dev/disk/by-id/google-work ]; then
+  # Formatted once, on the first boot only: reformatting on a later boot
+  # would throw away every checkpoint on it.
+  if ! blkid /dev/disk/by-id/google-work >/dev/null 2>&1; then
+    mkfs.ext4 -F -m 0 -E lazy_itable_init=0,lazy_journal_init=0,discard \
+      /dev/disk/by-id/google-work
+  fi
+  mkdir -p "$WORK"
+  mount -o discard,defaults /dev/disk/by-id/google-work "$WORK" || true
+else
+  WORK=/opt/warsh
+  echo "no data disk attached; working on the boot disk at $WORK"
+  mkdir -p "$WORK"
 fi
-mkdir -p "$WORK"
-mount -o discard,defaults /dev/disk/by-id/google-work "$WORK" || true
 chmod 777 "$WORK"
+df -h "$WORK" | tail -1
 
 if [ ! -d "$WORK/warsh-data" ]; then
   git clone -q "$REPO" "$WORK/warsh-data"

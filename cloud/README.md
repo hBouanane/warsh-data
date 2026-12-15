@@ -5,8 +5,13 @@ hundreds of hours rather than a handful.
 
 | | on-demand | spot |
 |---|---|---|
-| `g2-standard-8` (1× L4, 8 vCPU, 32 GB) | ~$0.85/h | **~$0.27/h** |
-| $300 buys | ~350 h | **~1,100 h** |
+| `g2-standard-8` (1× L4, 8 vCPU, 32 GB) | ~$0.85/h | ~$0.27/h |
+| $300 buys | ~350 h | ~1,100 h |
+
+On-demand and spot are **separate quotas** (`NVIDIA_L4_GPUS` against
+`PREEMPTIBLE_NVIDIA_L4_GPUS`); being granted one does not give you the other.
+On-demand is simpler and 350 hours is already several epochs, so it is the
+better starting point if that is the quota you have.
 
 Spot instances can be taken back at thirty seconds' notice. That is only
 workable because an interrupted run here costs minutes: the checkpoints live
@@ -53,34 +58,54 @@ times.
 cd warsh-data && warsh-data build-dataset -o out/dataset --push Haitam03/warsh-phonemes
 ```
 
-## 4. Create the disk and the VM
+## 4. Create the VM
 
-A separate persistent disk, so checkpoints outlive the instance:
-
-```bash
-gcloud compute disks create warsh-work --size=200GB --type=pd-balanced --zone=us-central1-a
-```
+On-demand, with no second disk:
 
 ```bash
 gcloud compute instances create warsh-train \
-  --zone=us-central1-a \
+  --zone=europe-west4-a \
   --machine-type=g2-standard-8 \
-  --provisioning-model=SPOT \
-  --instance-termination-action=STOP \
   --image-family=pytorch-latest-gpu --image-project=deeplearning-platform-release \
-  --boot-disk-size=100GB \
-  --disk=name=warsh-work,device-name=work,mode=rw,auto-delete=no \
+  --boot-disk-size=150GB --boot-disk-type=pd-balanced \
   --maintenance-policy=TERMINATE \
   --metadata-from-file=startup-script=cloud/startup.sh \
   --metadata=hf-token=YOUR_HF_TOKEN,wandb-key=YOUR_WANDB_KEY
 ```
 
-`--instance-termination-action=STOP` rather than `DELETE`: a stopped instance
-keeps its disks and configuration, so restarting it re-runs the startup script
-and resumes.
+150 GB covers the image (~50 GB), three checkpoints with their optimiser
+state (~21 GB for a 580M model) and the splits, with room to spare. Add
+another 25 GB if you intend to pull the audio corpus locally.
 
-The `pytorch-latest-gpu` image ships CUDA and PyTorch, which saves installing
-a driver on every boot.
+**Stop it when you are not training.** On-demand bills by the second while the
+instance runs, about $20 a day idle:
+
+```bash
+gcloud compute instances stop warsh-train --zone=europe-west4-a
+```
+
+A stopped instance keeps its boot disk and its configuration, so starting it
+again re-runs the startup script and `--resume` continues. Only the disk
+bills while it is stopped, a few dollars a month.
+
+### Only on a preemptible instance
+
+A spot VM can be destroyed rather than stopped, so there a separate disk is
+worth it:
+
+```bash
+gcloud compute disks create warsh-work --size=200GB --type=pd-balanced --zone=europe-west4-a
+```
+
+and add to the create command:
+
+```
+  --provisioning-model=SPOT --instance-termination-action=STOP \
+  --disk=name=warsh-work,device-name=work,mode=rw,auto-delete=no
+```
+
+`device-name=work` is not cosmetic: it is the path the startup script looks
+for. Without a disk attached, the script works on the boot disk instead.
 
 ## 5. Watch it
 
@@ -106,9 +131,10 @@ already-running instance is a no-op.
 
 ## Costs to keep an eye on
 
-- The 200 GB persistent disk is about **$20/month** and bills whether or not
-  the VM runs. Delete it when you are done.
-- A stopped instance bills for its disks, not its GPU.
+- **A running on-demand instance bills about $20 a day.** Stop it between
+  runs; this is the easiest way to lose the credit for nothing.
+- A stopped instance bills only for its disks, a few dollars a month.
+- Any separate disk bills whether or not the VM runs. Delete it when done.
 - Pulling audio from the Hub is ingress, which is free; pushing checkpoints is
   egress and small.
 
