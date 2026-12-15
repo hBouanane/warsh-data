@@ -17,3 +17,4 @@ venv/
 /segments.jsonl
 /segments.final.jsonl
 /corpus/
+full.jsonl
