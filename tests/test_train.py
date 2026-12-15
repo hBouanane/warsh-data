@@ -343,3 +343,72 @@ def test_the_grad_scaler_follows_the_dtype():
 
     source = inspect.getsource(train_ctc.main)
     assert "enabled=amp_dtype is torch.float16" in source
+
+
+# ------------------------------------------------------------------ tracking
+
+
+def test_tracking_is_a_no_op_without_a_project():
+    from tracking import Tracker
+
+    t = Tracker().start()
+    assert not t.enabled
+    t.log({"loss": 1.0}, step=1)          # must not raise
+    t.summary({"best": 0.1})
+    t.finish()
+
+
+def test_a_missing_wandb_does_not_stop_training(monkeypatch, capsys):
+    """A run that dies because its logging backend is absent has lost hours of
+    GPU time to something that was never the point."""
+    import builtins
+
+    from tracking import Tracker
+
+    real_import = builtins.__import__
+
+    def no_wandb(name, *args, **kwargs):
+        if name == "wandb":
+            raise ImportError("no wandb")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_wandb)
+    t = Tracker(project="warsh").start()
+    assert not t.enabled
+    assert "wandb not installed" in capsys.readouterr().out
+
+
+def test_a_failing_log_disables_tracking_rather_than_raising(capsys):
+    """One failed network call must not become an exception inside the loop,
+    where it would take the run down a thousand steps later."""
+    from tracking import Tracker
+
+    class Exploding:
+        def log(self, *a, **k):
+            raise RuntimeError("service down")
+
+    t = Tracker(project="x", enabled=True, _run=Exploding())
+    t.log({"loss": 1.0})
+    assert not t.enabled
+    assert "continuing without it" in capsys.readouterr().out
+    t.log({"loss": 1.0})                  # still silent afterwards
+
+
+def test_eight_bit_adam_falls_back_when_unavailable(monkeypatch, capsys):
+    """bitsandbytes is the difference between fitting a T4 and not, but its
+    absence is a slower run, not a failed one."""
+    import builtins
+
+    torch = pytest.importorskip("torch")
+    real_import = builtins.__import__
+
+    def no_bnb(name, *args, **kwargs):
+        if name == "bitsandbytes":
+            raise ImportError("no bitsandbytes")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_bnb)
+    model = torch.nn.Linear(4, 4)
+    opt = train_ctc.build_optimizer(model, 1e-4, adam8bit=True)
+    assert isinstance(opt, torch.optim.AdamW)
+    assert "bitsandbytes not installed" in capsys.readouterr().out

@@ -19,21 +19,59 @@ CTC head partway up (`--early-head-layer`). Deep layers learn the text well
 enough to start repairing what they hear; an early layer has not. Where the two
 heads disagree is where a checker should look.
 
-## Memory
+## Memory: fitting a Colab T4
 
-`facebook/w2v-bert-2.0` is 580M parameters: roughly 2.3 GB of weights plus
-about 4.6 GB of AdamW state, before activations. **It will not train on a card
-smaller than ~16 GB.** A Colab T4 is enough; a 4 GB laptop GPU is not.
+A T4 gives about **15 GB**. `facebook/w2v-bert-2.0` is 580M parameters, and
+plain fp32 AdamW wants roughly:
 
-To check the pipeline on a small card, run any smaller CTC checkpoint — the
+| | |
+|---|---|
+| weights | 2.3 GB |
+| gradients | 2.3 GB |
+| AdamW moments | 4.6 GB |
+| **before any activations** | **9.2 GB** |
+
+That leaves under 6 GB for activations, which 30-second clips will exceed. Two
+flags fix it:
+
+```bash
+--adam8bit              # moments 4.6 GB -> ~1.2 GB
+--grad-checkpointing    # recompute activations instead of storing them
+```
+
+`--adam8bit` needs `pip install bitsandbytes`; without it the script says so
+and carries on in fp32.
+
+A T4 is also **pre-Ampere (sm_75), so it has no native bfloat16** and will
+autocast in fp16. That matters: fp16's exponent range is narrow enough that a
+non-finite loss is possible, and those batches are skipped by the grad scaler
+— wasted work. The script counts them and prints the total, so watch that
+number. If it is a large fraction of your batches, something is wrong rather
+than merely unlucky.
+
+**Do not pass `--add-adapter` on a T4.** Neither checkpoint ships an adapter,
+so the flag bolts randomly initialised convolutions onto a trained encoder,
+and in fp16 that produced a non-finite loss on most batches here. It is only
+worth it for the halved frame rate, and at 50 Hz against roughly five
+phonemes a second there are already ten frames per phoneme.
+
+To check the pipeline on a smaller card, run any smaller CTC checkpoint — the
 script takes `--model`, not a fixed architecture:
 
 ```bash
 python train/train_ctc.py --data out/dataset --model facebook/wav2vec2-base \
-    --limit 40 --epochs 1 --batch-size 2 --eval-every 8 --out out/smoke
+    --limit 64 --epochs 1 --batch-size 2 --max-seconds 12 --out out/smoke
 ```
 
-`--grad-checkpointing` trades compute for memory if you are close to the limit.
+## Tracking
+
+```bash
+--wandb warsh-ctc --run-name w2v-bert-baseline
+```
+
+Logs loss, learning rate, validation PER, best PER, peak GPU memory, and the
+NaN and OOM counts. Optional in every sense: a missing `wandb`, no API key or
+a service outage each cost a warning rather than the run.
 
 ## In Colab
 
@@ -67,7 +105,10 @@ the manifest):
 Then train:
 
 ```bash
-!cd warsh-data && python train/train_ctc.py --data out/dataset --repo Haitam03/warsh-v3 --batch-size 8 --accum 4 --epochs 5
+!cd warsh-data && python train/train_ctc.py --data out/dataset --repo Haitam03/warsh-v3 \
+    --batch-size 4 --accum 8 --epochs 5 \
+    --adam8bit --grad-checkpointing \
+    --wandb warsh-ctc --push Haitam03/warsh-ctc-v1 --resume
 ```
 
 ### Pull the audio first if you can
@@ -145,6 +186,11 @@ you have to remember after a long job is the step that gets skipped.
 | `--keep 3` | How many best-scoring checkpoints to retain. |
 | `--push REPO` | Publish the best checkpoint to a HF model repo as it improves. |
 | `--resume` | Continue from the latest checkpoint, optimiser state included. |
+| `--adam8bit` | 8-bit AdamW; ~3.4 GB less optimiser state on a 580M model. |
+| `--grad-checkpointing` | Recompute activations rather than store them. |
+| `--freeze-feature-encoder` | Skip fine-tuning the convolutional front end. |
+| `--wandb PROJECT` | Log metrics to Weights & Biases. |
+| `--max-oom 50` | Batches to skip for memory before giving up. |
 
 ## Evaluating
 

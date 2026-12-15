@@ -41,6 +41,9 @@ from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from tracking import Tracker  # noqa: E402
+
 SAMPLE_RATE = 16000
 #: w2v-BERT 2.0 is the encoder a comparable system used as its teacher before
 #: distilling to something phone-sized.  Starting from it rather than from
@@ -551,8 +554,34 @@ Built with [warsh-data](https://github.com/hBouanane/warsh-data).
 # Training
 
 
+def build_optimizer(model, lr: float, adam8bit: bool):
+    """AdamW, in 8 bits where asked for and available.
+
+    AdamW keeps two fp32 moments per parameter, so a 580M-parameter encoder
+    costs about 4.6 GB of optimiser state on top of 2.3 GB of weights and
+    2.3 GB of gradients -- 9.2 GB before a single activation, against the
+    ~15 GB a Colab T4 actually offers. Quantising the moments to 8 bits takes
+    that 4.6 GB to about 1.2 and changes the result very little.
+    """
+    import torch
+
+    if adam8bit:
+        try:
+            import bitsandbytes as bnb
+
+            print("optimiser: 8-bit AdamW")
+            return bnb.optim.AdamW8bit(model.parameters(), lr=lr,
+                                       weight_decay=0.01)
+        except ImportError:
+            print("bitsandbytes not installed; using fp32 AdamW "
+                  "(pip install bitsandbytes)", flush=True)
+    return torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
+
+
 def build_model(vocab: Vocab, model_id: str, early_head_layer: int,
-                gradient_checkpointing: bool = False):
+                gradient_checkpointing: bool = False,
+                freeze_feature_encoder: bool = False,
+                add_adapter: bool = False):
     """Any CTC checkpoint, not one architecture.
 
     ``AutoModelForCTC`` rather than a named class so the same script can run
@@ -570,13 +599,28 @@ def build_model(vocab: Vocab, model_id: str, early_head_layer: int,
     # downsampled it; without this one such clip returns an infinite loss and
     # takes the whole run with it.
     config.ctc_zero_infinity = True
-    if hasattr(config, "add_adapter"):
+    # Off by default. An adapter halves the frame rate, which saves memory,
+    # but neither checkpoint ships one -- so turning it on bolts randomly
+    # initialised convolutions onto a trained encoder, and in fp16 those
+    # produced a non-finite loss on most batches. At 50 Hz against roughly
+    # five phonemes a second there are ten frames per phoneme already, which
+    # is ample for CTC.
+    if add_adapter and hasattr(config, "add_adapter"):
         config.add_adapter = True
     model = AutoModelForCTC.from_pretrained(
         model_id, config=config, ignore_mismatched_sizes=True)
 
     if gradient_checkpointing:
         model.gradient_checkpointing_enable()
+    if freeze_feature_encoder:
+        # The convolutional front end learns low-level acoustics that transfer
+        # unchanged; fine-tuning it is the standard thing to skip, and it
+        # removes its gradients and optimiser state from the budget.
+        for attr in ("freeze_feature_encoder", "freeze_feature_extractor"):
+            if hasattr(model, attr):
+                getattr(model, attr)()
+                print(f"froze the feature encoder ({attr})")
+                break
     if early_head_layer:
         _attach_early_head(model, vocab, early_head_layer)
     return model
@@ -668,6 +712,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--no-augment", action="store_true")
     parser.add_argument("--grad-checkpointing", action="store_true",
                         help="trade compute for memory on a small card")
+    parser.add_argument("--add-adapter", action="store_true",
+                        help="halve the frame rate with a fresh adapter; "
+                             "costs stability in fp16")
+    parser.add_argument("--adam8bit", action="store_true",
+                        help="8-bit AdamW; ~3.4 GB less state on a 580M model")
+    parser.add_argument("--freeze-feature-encoder", action="store_true",
+                        help="do not fine-tune the convolutional front end")
+    parser.add_argument("--wandb", metavar="PROJECT",
+                        help="log to Weights & Biases under this project")
+    parser.add_argument("--run-name", help="name for the wandb run")
     parser.add_argument("--sort-by-length", action="store_true", default=True,
                         help="batch similar lengths together, capping peak memory")
     parser.add_argument("--eval-every", type=int, default=1000)
@@ -727,13 +781,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model = build_model(vocab, args.model, args.early_head_layer,
-                        args.grad_checkpointing).to(device)
+                        args.grad_checkpointing,
+                        args.freeze_feature_encoder,
+                        args.add_adapter).to(device)
     print(f"device: {device}")
 
     steps = max(1, len(train_loader) // args.accum) * args.epochs
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr,
-                                  weight_decay=0.01)
+    optimizer = build_optimizer(model, args.lr, args.adam8bit)
     schedule = get_linear_schedule_with_warmup(optimizer, args.warmup, steps)
+    tracker = Tracker(
+        project=args.wandb, name=args.run_name,
+        config={k: v for k, v in vars(args).items() if k != "wandb"},
+    ).start()
+
     amp_dtype = _autocast_dtype(device)
     # The scaler exists for fp16's narrow range; bf16 has float32's exponent
     # and needs none, and enabling it there only costs skipped steps.
@@ -838,6 +898,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     note = f"  ({nan_losses} nan)" if nan_losses else ""
                     print(f"  epoch {epoch} step {step}/{steps}  "
                           f"loss {shown}{note}  {elapsed/60:.0f}m", flush=True)
+                    tracker.log({
+                        "train/loss": float(np.mean(recent)) if recent else None,
+                        "train/lr": schedule.get_last_lr()[0],
+                        "train/nan_batches": nan_losses,
+                        "train/oom_batches": oom,
+                        "train/epoch": epoch,
+                        "train/gpu_gb": (torch.cuda.max_memory_allocated() / 2**30
+                                         if device == "cuda" else 0),
+                    }, step=step)
 
                 if args.eval_every and step % args.eval_every == 0:
                     scores = evaluate(model, val_loader, vocab, device, 400)
@@ -847,12 +916,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                           f"{scores['clips']} clips"
                           + (f"  saved {saved.name}" if saved else ""),
                           flush=True)
+                    tracker.log({"val/per": scores["per"],
+                                 "val/best_per": checkpoints.best_score},
+                                step=step)
 
         scores = evaluate(model, val_loader, vocab, device)
         saved = checkpoints.save(model, vocab, step, scores["per"],
                                  optimizer, schedule, scaler, epoch + 1)
         print(f"epoch {epoch} done: val PER {scores['per']:.4f}"
               + (f"  saved {saved.name}" if saved else ""), flush=True)
+        tracker.log({"val/per_full": scores["per"], "val/epoch": epoch},
+                    step=step)
 
     print("")
     if oom:
@@ -864,9 +938,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for score, at, path in checkpoints.best:
         print(f"  {path.name}   val PER {score:.4f}")
 
+    tracker.summary({"best_per": checkpoints.best_score,
+                     "nan_batches": nan_losses, "oom_batches": oom})
+
     if args.push:
         url = checkpoints.push(vocab, notes=f"Trained from `{args.model}`.")
         print(f"pushed best to {url}")
+        tracker.summary({"model": url})
+    tracker.finish()
     return 0
 
 
