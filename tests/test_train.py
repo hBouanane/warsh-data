@@ -292,3 +292,16 @@ def test_nothing_is_pushed_without_a_repo(tmp_path):
     keeper = train_ctc.Checkpoints(tmp_path, keep=1)
     keeper.save(FakeModel(), Vocab(["a"]), 100, 0.3)
     assert keeper.push(Vocab(["a"])) is None
+
+
+def test_out_of_memory_guidance_names_the_flags_to_change(tmp_path):
+    """A run that dies on one oversized batch has wasted every hour before
+    it, and on a session that ends on its own schedule those hours are not
+    reliably available again. The message has to say what to lower, since the
+    traceback alone does not."""
+    import inspect
+
+    source = inspect.getsource(train_ctc.main)
+    assert "OutOfMemoryError" in source, "OOM must be caught, not fatal"
+    assert "--batch-size" in source and "--grad-checkpointing" in source, (
+        "the error should name the flags that fix it")

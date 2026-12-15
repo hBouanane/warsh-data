@@ -675,6 +675,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--push", metavar="REPO",
                         help="publish the best checkpoint to this HF model repo")
     parser.add_argument("--private", action="store_true")
+    parser.add_argument("--max-oom", type=int, default=50,
+                        help="skip this many out-of-memory batches before "
+                             "giving up (default: 50)")
     parser.add_argument("--resume", nargs="?", const="auto", default=None,
                         help="resume from a checkpoint; bare --resume finds "
                              "the latest in --out")
@@ -751,6 +754,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
               f"best PER {checkpoints.best_score:.4f}", flush=True)
 
     started = time.time()
+    oom = 0
 
     for epoch in range(first_epoch, args.epochs):
         train_set.epoch = epoch
@@ -762,19 +766,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             features, _references, _ids = batch
             features = {k: v.to(device) for k, v in features.items()}
 
-            with torch.amp.autocast("cuda", enabled=device == "cuda"):
-                output = model(**features)
-                loss = output.loss
-                if args.early_head_layer and getattr(model, "_captured", None):
-                    hidden = model._captured.get("hidden")
-                    if hidden is not None:
-                        early = model.early_head(hidden)
-                        loss = loss + args.early_head_weight * _ctc_loss(
-                            early, features["labels"],
-                            features.get("attention_mask"))
-                loss = loss / args.accum
+            try:
+                with torch.amp.autocast("cuda", enabled=device == "cuda"):
+                    output = model(**features)
+                    loss = output.loss
+                    if args.early_head_layer and getattr(model, "_captured", None):
+                        hidden = model._captured.get("hidden")
+                        if hidden is not None:
+                            early = model.early_head(hidden)
+                            loss = loss + args.early_head_weight * _ctc_loss(
+                                early, features["labels"],
+                                features.get("attention_mask"))
+                    loss = loss / args.accum
 
-            scaler.scale(loss).backward()
+                scaler.scale(loss).backward()
+            except torch.cuda.OutOfMemoryError:
+                # Batches are length-sorted, so the longest clips arrive
+                # together and one batch can exceed the card while every
+                # other fits. Losing that batch costs a fraction of an epoch;
+                # losing the run costs hours, and on a session that ends on
+                # its own schedule those hours are not reliably available.
+                oom += 1
+                optimizer.zero_grad(set_to_none=True)
+                del features
+                torch.cuda.empty_cache()
+                if oom > args.max_oom:
+                    raise RuntimeError(
+                        f"{oom} out-of-memory batches; the card is too small "
+                        f"for --batch-size {args.batch_size} at "
+                        f"--max-seconds {args.max_seconds}. Lower either, or "
+                        f"add --grad-checkpointing.")
+                if oom % 10 == 1:
+                    print(f"  skipped {oom} batch(es) for memory", flush=True)
+                continue
+
             running.append(float(loss) * args.accum)
 
             if (i + 1) % args.accum == 0:
@@ -808,6 +833,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
               + (f"  saved {saved.name}" if saved else ""), flush=True)
 
     print("")
+    if oom:
+        print(f"skipped {oom} batch(es) for memory")
     print(f"kept {len(checkpoints.best)} checkpoint(s) in {out_dir}:")
     for score, at, path in checkpoints.best:
         print(f"  {path.name}   val PER {score:.4f}")
