@@ -32,6 +32,7 @@ import functools
 import json
 import math
 import random
+import shutil
 import sys
 import time
 from dataclasses import dataclass
@@ -369,6 +370,180 @@ def per(reference: str, hypothesis: str) -> float:
 
 
 # --------------------------------------------------------------------------
+# Checkpoints
+
+
+class Checkpoints:
+    """Keep the best few by score, and enough state to resume.
+
+    Three things that a single ``save_pretrained`` at the end does not give:
+
+    *The best is not the last.* Validation PER rises again once a run starts
+    overfitting, so the final weights are routinely worse than something from
+    the middle of training. Keeping the top few by score means the good one
+    survives, and keeping more than one means a rollback is possible when the
+    best turns out to be a fluke of a small validation slice.
+
+    *A run that dies is not a run lost.* A Colab session ends on its own
+    schedule, and a trainer that saves only weights cannot resume: the
+    optimiser's moments and the schedule's position are state, and dropping
+    them restarts the learning rate and the momentum from nothing.
+
+    *An artefact nobody can fetch is not finished.* Pushing the best to the
+    Hub as it improves means the result outlives the machine.
+    """
+
+    def __init__(self, out_dir: Path, keep: int = 3,
+                 repo_id: Optional[str] = None, private: bool = False) -> None:
+        self.out_dir = Path(out_dir)
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.keep = keep
+        self.repo_id = repo_id
+        self.private = private
+        #: (score, step, directory), lowest score first -- PER, so less is
+        #: better. Rebuilt from disk so a resumed run does not forget what it
+        #: already beat and start deleting good checkpoints.
+        self.best: List[tuple] = self._existing()
+
+    def _existing(self) -> List[tuple]:
+        found = []
+        for path in sorted(self.out_dir.glob("checkpoint-*")):
+            meta = path / "metrics.json"
+            if meta.exists():
+                try:
+                    data = json.loads(meta.read_text(encoding="utf-8"))
+                    found.append((data["per"], data["step"], path))
+                except Exception:
+                    continue
+        return sorted(found)[: self.keep]
+
+    @property
+    def best_score(self) -> float:
+        return self.best[0][0] if self.best else math.inf
+
+    def save(self, model, vocab: Vocab, step: int, score: float,
+             optimizer=None, schedule=None, scaler=None,
+             epoch: int = 0) -> Optional[Path]:
+        """Write a checkpoint if it earns a place; prune the rest."""
+        import torch
+
+        if len(self.best) >= self.keep and score >= self.best[-1][0]:
+            return None
+
+        path = self.out_dir / f"checkpoint-{step:07d}"
+        path.mkdir(parents=True, exist_ok=True)
+        model.save_pretrained(path, safe_serialization=True)
+        (path / "vocab.json").write_text(
+            json.dumps(vocab.tokens, ensure_ascii=False), encoding="utf-8")
+        (path / "metrics.json").write_text(
+            json.dumps({"per": score, "step": step, "epoch": epoch},
+                       indent=1), encoding="utf-8")
+
+        # Separate from the weights: resuming needs it, inference does not,
+        # and it is several times the size of the model.
+        if optimizer is not None:
+            torch.save({
+                "optimizer": optimizer.state_dict(),
+                "schedule": schedule.state_dict() if schedule else None,
+                "scaler": scaler.state_dict() if scaler else None,
+                "step": step, "epoch": epoch, "per": score,
+                "early_head": getattr(model, "early_head", None) and
+                              model.early_head.state_dict(),
+            }, path / "trainer_state.pt")
+
+        self.best = sorted(self.best + [(score, step, path)])
+        for _score, _step, stale in self.best[self.keep:]:
+            shutil.rmtree(stale, ignore_errors=True)
+        self.best = self.best[: self.keep]
+
+        if path in [b[2] for b in self.best]:
+            self._link_best()
+        return path
+
+    def _link_best(self) -> None:
+        """A stable path to the best, since the directory name moves."""
+        marker = self.out_dir / "best.json"
+        score, step, path = self.best[0]
+        marker.write_text(json.dumps(
+            {"per": score, "step": step, "path": path.name}, indent=1),
+            encoding="utf-8")
+
+    def latest(self) -> Optional[Path]:
+        """The most recent checkpoint by step, for resuming."""
+        kept = sorted(self.out_dir.glob("checkpoint-*"))
+        return kept[-1] if kept else None
+
+    def push(self, vocab: Vocab, notes: str = "") -> Optional[str]:
+        """Publish the best checkpoint, weights and vocabulary only."""
+        if not self.repo_id or not self.best:
+            return None
+        from huggingface_hub import HfApi
+
+        score, step, path = self.best[0]
+        api = HfApi()
+        api.create_repo(self.repo_id, private=self.private, exist_ok=True)
+        api.upload_file(
+            path_or_fileobj=_model_card(self.repo_id, score, step, vocab,
+                                        notes).encode("utf-8"),
+            path_in_repo="README.md", repo_id=self.repo_id,
+            commit_message=f"Model card (PER {score:.4f})")
+        api.upload_folder(
+            folder_path=str(path), repo_id=self.repo_id,
+            # The optimiser state is for resuming on the machine that made
+            # it, not for anyone downloading the model.
+            ignore_patterns=["trainer_state.pt"],
+            commit_message=f"step {step}, val PER {score:.4f}")
+        return f"https://huggingface.co/{self.repo_id}"
+
+
+def _model_card(repo_id: str, score: float, step: int, vocab: Vocab,
+                notes: str) -> str:
+    return f"""---
+license: cc-by-nc-4.0
+language:
+  - ar
+tags:
+  - automatic-speech-recognition
+  - ctc
+  - quran
+  - warsh
+  - phoneme-recognition
+---
+
+# {repo_id}
+
+A CTC phoneme recogniser for Warsh recitation. It writes down what was *said*;
+comparing that with the expected text is what detects a mistake.
+
+| | |
+|---|---|
+| validation PER | **{score:.4f}** |
+| step | {step} |
+| phonemes | {len(vocab.tokens)} (+ CTC blank) |
+
+Trained on [Haitam03/warsh-v3](https://huggingface.co/datasets/Haitam03/warsh-v3),
+labelled with [quranic-phonemizer](https://github.com/QUD-Technologies/quranic-phonemizer)
+(MIT). Validation holds out **whole reciters**, so the score is on voices the
+model never heard.
+
+## What it does not do
+
+Madd length is not in the inventory: `a:` is `a:` whether held two counts or
+six. That is a duration, and it needs a separate head.
+
+It is CTC on purpose. A decoder would memorise the text and emit the correct
+word when a reciter says the wrong one, which destroys the thing this is for.
+
+**PER measures transcription of correct recitation.** It does not say whether
+errors are detected; that needs recordings containing deliberate mistakes.
+
+{notes}
+
+Built with [warsh-data](https://github.com/hBouanane/warsh-data).
+"""
+
+
+# --------------------------------------------------------------------------
 # Training
 
 
@@ -495,6 +670,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--log-every", type=int, default=50)
     parser.add_argument("--limit", type=int, default=0,
                         help="use only N training clips, for a smoke test")
+    parser.add_argument("--keep", type=int, default=3,
+                        help="how many best checkpoints to keep (default: 3)")
+    parser.add_argument("--push", metavar="REPO",
+                        help="publish the best checkpoint to this HF model repo")
+    parser.add_argument("--private", action="store_true")
+    parser.add_argument("--resume", nargs="?", const="auto", default=None,
+                        help="resume from a checkpoint; bare --resume finds "
+                             "the latest in --out")
     args = parser.parse_args(argv)
 
     import torch
@@ -547,12 +730,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     scaler = torch.amp.GradScaler("cuda", enabled=device == "cuda")
 
     out_dir = Path(args.out)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    best = math.inf
+    checkpoints = Checkpoints(out_dir, keep=args.keep, repo_id=args.push,
+                              private=args.private)
     step = 0
+    first_epoch = 0
+
+    if args.resume:
+        resume_from = (checkpoints.latest() if args.resume == "auto"
+                       else Path(args.resume))
+        if resume_from and (resume_from / "trainer_state.pt").exists():
+            step, first_epoch = _resume(model, optimizer, schedule, scaler,
+                                        resume_from, device)
+            print(f"resumed from {resume_from} at step {step}, "
+                  f"epoch {first_epoch}", flush=True)
+        else:
+            print(f"nothing to resume from in {out_dir}; starting fresh",
+                  flush=True)
+    if checkpoints.best:
+        print(f"{len(checkpoints.best)} checkpoint(s) already kept, "
+              f"best PER {checkpoints.best_score:.4f}", flush=True)
+
     started = time.time()
 
-    for epoch in range(args.epochs):
+    for epoch in range(first_epoch, args.epochs):
         train_set.epoch = epoch
         train_sampler.epoch = epoch
         running = []
@@ -594,24 +794,55 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
                 if args.eval_every and step % args.eval_every == 0:
                     scores = evaluate(model, val_loader, vocab, device, 400)
-                    print(f"  >> val PER {scores['per']:.4f} "
-                          f"on {scores['clips']} clips", flush=True)
-                    if scores["per"] < best:
-                        best = scores["per"]
-                        model.save_pretrained(out_dir / "best")
-                        (out_dir / "best" / "vocab.json").write_text(
-                            json.dumps(vocab.tokens, ensure_ascii=False),
-                            encoding="utf-8")
-                        print(f"  >> saved {out_dir / 'best'}", flush=True)
+                    saved = checkpoints.save(model, vocab, step, scores["per"],
+                                             optimizer, schedule, scaler, epoch)
+                    print(f"  >> val PER {scores['per']:.4f} on "
+                          f"{scores['clips']} clips"
+                          + (f"  saved {saved.name}" if saved else ""),
+                          flush=True)
 
         scores = evaluate(model, val_loader, vocab, device)
-        print(f"epoch {epoch} done: val PER {scores['per']:.4f}", flush=True)
+        saved = checkpoints.save(model, vocab, step, scores["per"],
+                                 optimizer, schedule, scaler, epoch + 1)
+        print(f"epoch {epoch} done: val PER {scores['per']:.4f}"
+              + (f"  saved {saved.name}" if saved else ""), flush=True)
 
-    model.save_pretrained(out_dir / "last")
-    (out_dir / "last" / "vocab.json").write_text(
-        json.dumps(vocab.tokens, ensure_ascii=False), encoding="utf-8")
-    print(f"best val PER {best:.4f}; wrote {out_dir}")
+    print("")
+    print(f"kept {len(checkpoints.best)} checkpoint(s) in {out_dir}:")
+    for score, at, path in checkpoints.best:
+        print(f"  {path.name}   val PER {score:.4f}")
+
+    if args.push:
+        url = checkpoints.push(vocab, notes=f"Trained from `{args.model}`.")
+        print(f"pushed best to {url}")
     return 0
+
+
+def _resume(model, optimizer, schedule, scaler, path: Path, device):
+    """Restore weights and the optimiser's state, not just the weights.
+
+    Dropping the optimiser moments and the schedule position restarts the
+    learning rate and the momentum from nothing, which makes a resumed run
+    measurably worse than an uninterrupted one -- and silently so, since the
+    loss recovers after a while and nothing says why it dipped.
+    """
+    import torch
+    from safetensors.torch import load_file
+
+    weights = path / "model.safetensors"
+    if weights.exists():
+        model.load_state_dict(load_file(str(weights)), strict=False)
+
+    state = torch.load(path / "trainer_state.pt", map_location=device,
+                       weights_only=False)
+    optimizer.load_state_dict(state["optimizer"])
+    if state.get("schedule") and schedule is not None:
+        schedule.load_state_dict(state["schedule"])
+    if state.get("scaler") and scaler is not None:
+        scaler.load_state_dict(state["scaler"])
+    if state.get("early_head") and hasattr(model, "early_head"):
+        model.early_head.load_state_dict(state["early_head"])
+    return state.get("step", 0), state.get("epoch", 0)
 
 
 def _ctc_loss(logits, labels, attention_mask=None):

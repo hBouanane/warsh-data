@@ -847,6 +847,16 @@ def cmd_build_dataset(args: argparse.Namespace) -> int:
     print(f"  vocabulary: {len(vocab)} phonemes -> {out_dir / 'vocab.json'}")
     for name, path in written.items():
         print(f"  {name}: {path}")
+
+    if args.push:
+        from .dataset import push_splits
+
+        print("")
+        print(f"Pushing to {args.push} ...", flush=True)
+        url = push_splits(args.push, out_dir,
+                          extra=[Path(args.index)] if Path(args.index).exists()
+                          else [])
+        print(f"Pushed {url}")
     return 0
 
 
@@ -879,6 +889,64 @@ def cmd_phoneme_index(args: argparse.Namespace) -> int:
     path = index.save(Path(args.output))
     print(f"{total} words, {gaps} unmapped ({gaps/total:.3%})")
     print(f"Wrote {path}")
+    return 0
+
+
+def cmd_push_dataset(args: argparse.Namespace) -> int:
+    """Publish the derived splits so a rebuild is never needed twice."""
+    from .dataset import push_splits
+
+    out_dir = Path(args.input)
+    if not (out_dir / "train.jsonl").exists():
+        print(f"No splits in {out_dir}. Build them with:", file=sys.stderr)
+        print(f"  warsh-data build-dataset -o {out_dir}", file=sys.stderr)
+        return 1
+
+    extra = [Path(args.index)] if Path(args.index).exists() else []
+    print(f"Pushing {out_dir} -> {args.repo} ...", flush=True)
+    url = push_splits(args.repo, out_dir, private=args.private, extra=extra)
+    print(f"Pushed {url}")
+    print("")
+    print("Reuse it without rebuilding:")
+    print(f"  warsh-data pull-dataset {args.repo} -o {out_dir}")
+    return 0
+
+
+def cmd_pull_dataset(args: argparse.Namespace) -> int:
+    """Fetch published splits back to disk, in the layout the trainer wants."""
+    import pyarrow.parquet as pq
+    from huggingface_hub import hf_hub_download
+
+    out_dir = Path(args.output)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    got = 0
+    for name in ("train", "val", "test"):
+        try:
+            local = hf_hub_download(args.repo, f"data/{name}.parquet",
+                                    repo_type="dataset")
+        except Exception as exc:
+            print(f"  {name}: {exc}", file=sys.stderr)
+            continue
+        rows = pq.read_table(local).to_pylist()
+        target = out_dir / f"{name}.jsonl"
+        with target.open("w", encoding="utf-8") as fh:
+            for row in rows:
+                fh.write(json.dumps(row, ensure_ascii=False) + chr(10))
+        print(f"  {name}: {len(rows)} examples -> {target}")
+        got += 1
+
+    for extra in ("vocab.json", "phoneme_index.json"):
+        try:
+            local = hf_hub_download(args.repo, extra, repo_type="dataset")
+        except Exception:
+            continue
+        target = out_dir / extra
+        target.write_bytes(Path(local).read_bytes())
+        print(f"  {extra} -> {target}")
+
+    if not got:
+        print(f"Nothing fetched from {args.repo}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -1039,7 +1107,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--holdout-count", type=int, default=3)
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("-o", "--output", default="out/dataset")
+    p.add_argument("--push", metavar="REPO",
+                   help="publish the splits to this HF dataset repo when done")
     p.set_defaults(func=cmd_build_dataset)
+
+    p = sub.add_parser("push-dataset", help="publish the derived splits")
+    p.add_argument("repo", help="HF dataset repo to publish to")
+    p.add_argument("-i", "--input", default="out/dataset")
+    p.add_argument("--index", default="out/phoneme_index.json")
+    p.add_argument("--private", action="store_true")
+    p.set_defaults(func=cmd_push_dataset)
+
+    p = sub.add_parser("pull-dataset", help="fetch published splits back")
+    p.add_argument("repo")
+    p.add_argument("-o", "--output", default="out/dataset")
+    p.set_defaults(func=cmd_pull_dataset)
 
     p = sub.add_parser("quality", help="per-reciter label fit and waqf fit")
     p.add_argument("manifest", nargs="?", default="full.jsonl",

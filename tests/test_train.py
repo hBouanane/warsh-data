@@ -191,3 +191,104 @@ def test_a_label_longer_than_the_audio_does_not_explode():
     labels = torch.tensor([[1, 2, 3, 4, 1, 2, 3, 4]])
     loss = float(train_ctc._ctc_loss(logits, labels, torch.ones(1, 12)))
     assert loss != float("inf")
+
+
+# ------------------------------------------------------------- checkpoints
+
+
+class FakeModel:
+    """Enough of a model to exercise saving, without a GPU or a download."""
+
+    def __init__(self):
+        self.saved = []
+
+    def save_pretrained(self, path, **kw):
+        from pathlib import Path
+
+        Path(path).mkdir(parents=True, exist_ok=True)
+        (Path(path) / "model.safetensors").write_bytes(b"weights")
+        self.saved.append(Path(path))
+
+
+def test_only_the_best_few_are_kept(tmp_path):
+    """The last weights are routinely worse than something from the middle:
+    validation rises again once a run starts overfitting. Keeping several
+    means a rollback is possible when the best turns out to be a fluke of a
+    small validation slice."""
+    vocab = Vocab(["a", "b"])
+    keeper = train_ctc.Checkpoints(tmp_path, keep=3)
+    model = FakeModel()
+
+    for step, score in enumerate([0.50, 0.40, 0.45, 0.30, 0.60, 0.35], 1):
+        keeper.save(model, vocab, step * 100, score)
+
+    kept = sorted(s for s, _step, _p in keeper.best)
+    assert kept == [0.30, 0.35, 0.40]
+    assert keeper.best_score == 0.30
+    on_disk = sorted(p.name for p in tmp_path.glob("checkpoint-*"))
+    assert len(on_disk) == 3, on_disk
+
+
+def test_a_worse_score_is_not_written_at_all(tmp_path):
+    keeper = train_ctc.Checkpoints(tmp_path, keep=2)
+    model, vocab = FakeModel(), Vocab(["a"])
+    keeper.save(model, vocab, 100, 0.20)
+    keeper.save(model, vocab, 200, 0.25)
+    assert keeper.save(model, vocab, 300, 0.90) is None
+    assert len(list(tmp_path.glob("checkpoint-*"))) == 2
+
+
+def test_a_resumed_run_remembers_what_it_already_beat(tmp_path):
+    """Rebuilt from disk, or a resumed run starts with an empty list, treats
+    a mediocre score as the best so far, and deletes good checkpoints to make
+    room for it."""
+    vocab = Vocab(["a"])
+    first = train_ctc.Checkpoints(tmp_path, keep=3)
+    model = FakeModel()
+    for step, score in enumerate([0.30, 0.40, 0.50], 1):
+        first.save(model, vocab, step * 100, score)
+
+    second = train_ctc.Checkpoints(tmp_path, keep=3)
+    assert second.best_score == 0.30
+    assert len(second.best) == 3
+    assert second.save(model, vocab, 400, 0.80) is None, "0.80 beats nothing"
+
+
+def test_the_best_is_recorded_under_a_stable_name(tmp_path):
+    """The directory name moves with the step, so something has to say which
+    one is current without globbing and parsing."""
+    keeper = train_ctc.Checkpoints(tmp_path, keep=2)
+    keeper.save(FakeModel(), Vocab(["a"]), 500, 0.22)
+    marker = json.loads((tmp_path / "best.json").read_text(encoding="utf-8"))
+    assert marker["per"] == 0.22
+    assert marker["path"] == "checkpoint-0000500"
+    assert (tmp_path / marker["path"]).is_dir()
+
+
+def test_resume_state_is_written_beside_the_weights_not_inside_them(tmp_path):
+    """Optimiser moments are needed to resume and useless to anyone
+    downloading the model, so they are a separate file the push can skip."""
+    torch = pytest.importorskip("torch")
+
+    optimizer = torch.optim.AdamW([torch.nn.Parameter(torch.zeros(2))], lr=1e-4)
+    keeper = train_ctc.Checkpoints(tmp_path, keep=1)
+    path = keeper.save(FakeModel(), Vocab(["a"]), 100, 0.3, optimizer=optimizer)
+
+    assert (path / "trainer_state.pt").exists()
+    assert (path / "model.safetensors").exists()
+    state = torch.load(path / "trainer_state.pt", weights_only=False)
+    assert state["step"] == 100 and "optimizer" in state
+
+
+def test_latest_finds_the_newest_by_step_not_by_score(tmp_path):
+    keeper = train_ctc.Checkpoints(tmp_path, keep=3)
+    model, vocab = FakeModel(), Vocab(["a"])
+    keeper.save(model, vocab, 100, 0.20)
+    keeper.save(model, vocab, 900, 0.25)
+    assert keeper.latest().name == "checkpoint-0000900"
+
+
+def test_nothing_is_pushed_without_a_repo(tmp_path):
+    keeper = train_ctc.Checkpoints(tmp_path, keep=1)
+    keeper.save(FakeModel(), Vocab(["a"]), 100, 0.3)
+    assert keeper.push(Vocab(["a"])) is None

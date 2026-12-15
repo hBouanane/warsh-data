@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 __all__ = ["Example", "Split", "usable", "filter_rows", "split_by_reciter",
-           "join_runs", "build_examples", "write_splits"]
+           "join_runs", "build_examples", "write_splits", "push_splits"]
 
 #: Chosen over 0.80 deliberately: the 0.80-0.90 band is mostly the bootstrap
 #: recogniser writing Hafs orthography against a Warsh label, which is noise in
@@ -287,3 +287,104 @@ def vocabulary(examples: Iterable[Example]) -> List[str]:
     for example in examples:
         seen.update(example.phonemes.split())
     return sorted(seen)
+
+def push_splits(repo_id: str, out_dir: Path, token: Optional[str] = None,
+                private: bool = False, extra: Sequence[Path] = ()) -> str:
+    """Publish the training splits as parquet, audio excluded.
+
+    The splits are a derived artefact: thirty minutes of manifest reading,
+    phonemising and joining, and nothing but text at the end of it.  Keeping
+    them only on the machine that built them means paying that again after
+    every Colab restart, which is the normal case rather than the exception.
+
+    Parquet rather than the jsonl on disk: a third of the size, typed, and
+    ``load_dataset`` reads it directly.  The audio is deliberately absent --
+    these rows name segments in the corpus repo, and duplicating 21 GB of
+    FLAC to carry a label beside it would be absurd.
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from huggingface_hub import CommitOperationAdd, HfApi
+
+    out_dir = Path(out_dir)
+    api = HfApi(token=token)
+    api.create_repo(repo_id, repo_type="dataset", private=private,
+                    exist_ok=True)
+
+    operations = []
+    staged = out_dir / ".parquet"
+    staged.mkdir(parents=True, exist_ok=True)
+    counts = {}
+    for name in ("train", "val", "test"):
+        source = out_dir / f"{name}.jsonl"
+        if not source.exists():
+            continue
+        rows = [json.loads(line) for line in
+                source.read_text(encoding="utf-8").splitlines() if line.strip()]
+        counts[name] = len(rows)
+        table = pa.Table.from_pylist(rows)
+        local = staged / f"{name}.parquet"
+        pq.write_table(table, local, compression="zstd")
+        operations.append(CommitOperationAdd(
+            path_in_repo=f"data/{name}.parquet", path_or_fileobj=str(local)))
+
+    for path in [out_dir / "vocab.json", *extra]:
+        if Path(path).exists():
+            operations.append(CommitOperationAdd(
+                path_in_repo=Path(path).name, path_or_fileobj=str(path)))
+
+    if not operations:
+        raise FileNotFoundError(f"nothing to push from {out_dir}")
+
+    api.upload_file(
+        path_or_fileobj=_readme(repo_id, counts).encode("utf-8"),
+        path_in_repo="README.md", repo_id=repo_id, repo_type="dataset",
+        commit_message="Describe the splits")
+    api.create_commit(
+        repo_id=repo_id, repo_type="dataset", operations=operations,
+        commit_message=f"Publish splits: {', '.join(f'{k} {v}' for k, v in counts.items())}")
+    return f"https://huggingface.co/datasets/{repo_id}"
+
+
+def _readme(repo_id: str, counts: Dict[str, int]) -> str:
+    rows = "\n".join(f"| {k} | {v} |" for k, v in counts.items())
+    return f"""---
+license: cc-by-nc-4.0
+task_categories:
+  - automatic-speech-recognition
+language:
+  - ar
+configs:
+  - config_name: default
+    data_files:
+      - split: train
+        path: data/train.parquet
+      - split: validation
+        path: data/val.parquet
+      - split: test
+        path: data/test.parquet
+---
+
+# {repo_id}
+
+Phoneme labels for Warsh recitation, derived from
+[Haitam03/warsh-v3](https://huggingface.co/datasets/Haitam03/warsh-v3).
+
+| split | examples |
+|---|---|
+{rows}
+
+**No audio here.** Each row names one or more `segment_ids` in the corpus repo;
+fetch the audio from there.
+
+Labels are IPA from
+[quranic-phonemizer](https://github.com/QUD-Technologies/quranic-phonemizer)
+(MIT), riwayah `warsh`. Madd length is not encoded: `a:` is `a:` whether held
+two counts or six, because that is a duration rather than an identity.
+
+Splits hold out **whole reciters**, never random segments. Some training rows
+join consecutive segments so that a pause falls inside the clip rather than
+only at its end; `inner_pauses` says where.
+
+Built with [warsh-data](https://github.com/hBouanane/warsh-data).
+"""

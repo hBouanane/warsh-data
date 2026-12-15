@@ -86,6 +86,53 @@ the reciters you are training on and point at them:
 
 The whole corpus is ~21 GB. One reciter is ~1.4 GB.
 
+## Checkpoints, resume and publishing
+
+A Colab session ends on its own schedule. Three things follow from that, and
+all of them are on by default or one flag away.
+
+**Keep the best few, not the last.** Validation PER rises again once a run
+starts overfitting, so the final weights are routinely worse than something
+from the middle. `--keep 3` (the default) holds the three best by validation
+PER and prunes the rest. `best.json` always names the current best, since the
+directory name moves with the step.
+
+**Resume properly.** `--resume` picks up the latest checkpoint in `--out`,
+restoring the optimiser moments, the schedule position and the AMP scaler —
+not only the weights. Dropping those restarts the learning rate and the
+momentum from nothing, which makes a resumed run quietly worse than an
+uninterrupted one.
+
+```bash
+!cd warsh-data && python train/train_ctc.py --data out/dataset --out out/model --resume
+```
+
+**Push as you go.** `--push` publishes the best checkpoint to a model repo
+with a card carrying the metric and the step, so the result outlives the
+machine. The optimiser state is deliberately excluded — it is for resuming
+here, not for anyone downloading the model.
+
+```bash
+!cd warsh-data && python train/train_ctc.py --data out/dataset \
+    --out out/model --push Haitam03/warsh-ctc-v1 --resume
+```
+
+## Never rebuild the dataset twice
+
+The splits take about 30 minutes to produce and are pure text — 103 MB. Push
+them and a restart costs a download instead:
+
+```bash
+!cd warsh-data && warsh-data build-dataset -o out/dataset --push Haitam03/warsh-phonemes
+```
+
+```bash
+!cd warsh-data && warsh-data pull-dataset Haitam03/warsh-phonemes -o out/dataset
+```
+
+`--push` on the build itself, rather than a separate step, because the step
+you have to remember after a long job is the step that gets skipped.
+
 ## What the flags are for
 
 | flag | why it exists |
@@ -95,6 +142,9 @@ The whole corpus is ~21 GB. One reciter is ~1.4 GB.
 | `--no-augment` | Turns off phone-mic, codec, reverb, noise, speed and silence padding. Only for debugging; the augmentation is where robustness on real phones comes from. |
 | `--max-seconds 30` | The input window. Clips longer than this are skipped. |
 | `--limit N` | Use N training clips, for a smoke test. |
+| `--keep 3` | How many best-scoring checkpoints to retain. |
+| `--push REPO` | Publish the best checkpoint to a HF model repo as it improves. |
+| `--resume` | Continue from the latest checkpoint, optimiser state included. |
 
 ## Evaluating
 
