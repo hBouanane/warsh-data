@@ -28,6 +28,7 @@ Run:
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import math
 import random
@@ -527,7 +528,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                       args.batch_size, shuffle=shuffle)
         return DataLoader(
             dataset, batch_sampler=sampler, num_workers=args.workers,
-            collate_fn=lambda b: collate(b, processor),
+            collate_fn=functools.partial(collate, processor=processor),
             pin_memory=torch.cuda.is_available()), sampler
 
     train_loader, train_sampler = loader(train_set, train_clips, True)
