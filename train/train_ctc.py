@@ -828,6 +828,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     started = time.time()
     oom = nan_losses = 0
+    warned = []
 
     for epoch in range(first_epoch, args.epochs):
         train_set.epoch = epoch
@@ -901,8 +902,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     note = f"  ({nan_losses} nan)" if nan_losses else ""
                     print(f"  epoch {epoch} step {step}/{steps}  "
                           f"loss {shown}{note}  {elapsed/60:.0f}m", flush=True)
+                    _warn_if_unstable(step, nan_losses, amp_dtype, warned)
                     tracker.log({
                         "train/loss": float(np.mean(recent)) if recent else None,
+                        "train/nan_share": nan_losses / max(1, i + 1),
                         "train/lr": schedule.get_last_lr()[0],
                         "train/nan_batches": nan_losses,
                         "train/oom_batches": oom,
@@ -981,6 +984,42 @@ def _autocast_dtype(device: str, precision: str = "auto"):
         if major >= 8:
             return torch.bfloat16
     return torch.float16
+
+
+def _warn_if_unstable(step: int, nan_losses: int, amp_dtype, warned: list,
+                      threshold: float = 0.2) -> None:
+    """Say it loudly when fp16 is discarding a large share of the work.
+
+    A few non-finite losses are fp16 being fp16. A large fraction is a
+    different thing, and it is worse than slow: the grad scaler skips those
+    steps, so if the batches that overflow are systematically the longer or
+    louder ones, the gradient is computed on a filtered subset of the data.
+    The run still finishes and the loss curve still descends, which is why
+    this needs saying rather than counting.
+
+    Measured here on wav2vec2: fp16 discarded 44% of batches where fp32
+    discarded none.
+    """
+    import torch
+
+    if warned or amp_dtype is not torch.float16 or step < 100:
+        return
+    share = nan_losses / max(1, step)
+    if share < threshold:
+        return
+    warned.append(True)
+    print("", flush=True)
+    print(f"  !! {share:.0%} of steps have given a non-finite loss and were "
+          f"skipped.", flush=True)
+    print(f"  !! fp16 is discarding much of this run, and if the batches that "
+          f"overflow", flush=True)
+    print(f"  !! are the longer ones the gradient is biased, not merely "
+          f"slower.", flush=True)
+    print(f"  !! Restart with --precision fp32 --resume (add --adam8bit "
+          f"--grad-checkpointing", flush=True)
+    print(f"  !! if memory is tight). This card has no native bf16 to fall "
+          f"back on.", flush=True)
+    print("", flush=True)
 
 
 def _resume(model, optimizer, schedule, scaler, path: Path, device):

@@ -43,17 +43,39 @@ flags fix it:
 and carries on in fp32.
 
 A T4 is also **pre-Ampere (sm_75), so it has no native bfloat16** and will
-autocast in fp16. That matters: fp16's exponent range is narrow enough that a
-non-finite loss is possible, and those batches are skipped by the grad scaler
-— wasted work. The script counts them and prints the total, so watch that
-number. If it is a large fraction of your batches, something is wrong rather
-than merely unlucky.
+autocast in fp16. That is not a detail. Measured here on `wav2vec2-base`,
+96 clips:
 
-**Do not pass `--add-adapter` on a T4.** Neither checkpoint ships an adapter,
-so the flag bolts randomly initialised convolutions onto a trained encoder,
-and in fp16 that produced a non-finite loss on most batches here. It is only
-worth it for the halved frame rate, and at 50 Hz against roughly five
-phonemes a second there are already ten frames per phoneme.
+| precision | adapter | non-finite batches |
+|---|---|---|
+| fp16 | `--add-adapter` | 61 of 96 (64%) |
+| fp16 | none | 42 of 96 (44%) |
+| **fp32** | none | **0** |
+
+Those batches are skipped by the grad scaler, so the run finishes and the loss
+curve still descends — it has simply done far less work than it looks like.
+Worse, if the batches that overflow are systematically the longer or louder
+ones, the gradient is computed on a filtered subset of your data.
+
+The script prints the count, and says so loudly if the share passes 20%.
+If it does:
+
+```bash
+--precision fp32 --adam8bit --grad-checkpointing --resume
+```
+
+fp32 costs memory and speed, but 44% of batches discarded costs about as much
+and biases what remains.
+
+**Do not pass `--add-adapter` on a T4.** Neither checkpoint ships one, so the
+flag bolts randomly initialised convolutions onto a trained encoder — a third
+of the instability above. Its only benefit is halving the frame rate, and at
+50 Hz against roughly five phonemes a second CTC already has ten frames per
+phoneme.
+
+Caveat: those numbers are `wav2vec2-base`. `w2v-bert-2.0` was trained in
+bfloat16 and may behave differently — watch your own NaN count on the first
+real run rather than assuming either way.
 
 To check the pipeline on a smaller card, run any smaller CTC checkpoint — the
 script takes `--model`, not a fixed architecture:
@@ -191,6 +213,8 @@ you have to remember after a long job is the step that gets skipped.
 | `--freeze-feature-encoder` | Skip fine-tuning the convolutional front end. |
 | `--wandb PROJECT` | Log metrics to Weights & Biases. |
 | `--max-oom 50` | Batches to skip for memory before giving up. |
+| `--precision` | `auto` (bf16 where native, else fp16), or force `fp32`/`fp16`/`bf16`. |
+| `--add-adapter` | Halve the frame rate with a fresh adapter. Off by default; costs stability in fp16. |
 
 ## Evaluating
 

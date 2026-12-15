@@ -425,3 +425,30 @@ def test_precision_can_be_forced(monkeypatch):
     assert train_ctc._autocast_dtype("cuda", "fp16") is torch.float16
     assert train_ctc._autocast_dtype("cuda", "bf16") is torch.bfloat16
     assert train_ctc._autocast_dtype("cpu", "bf16") is None, "cpu has no autocast here"
+
+
+def test_a_high_nan_rate_is_announced_not_just_counted(capsys):
+    """A few non-finite losses are fp16 being fp16. A large fraction means the
+    gradient is computed on whichever batches happened not to overflow -- a
+    biased subset, not merely a slower run -- and the loss curve still
+    descends, so nothing else will say so."""
+    torch = pytest.importorskip("torch")
+
+    warned = []
+    train_ctc._warn_if_unstable(500, 250, torch.float16, warned)
+    out = capsys.readouterr().out
+    assert "--precision fp32" in out
+    assert warned, "should latch so it is said once, not every log line"
+
+    train_ctc._warn_if_unstable(600, 300, torch.float16, warned)
+    assert capsys.readouterr().out == "", "must not repeat"
+
+
+def test_no_warning_when_fp16_is_behaving_or_unused(capsys):
+    torch = pytest.importorskip("torch")
+
+    train_ctc._warn_if_unstable(500, 5, torch.float16, [])
+    train_ctc._warn_if_unstable(500, 400, torch.bfloat16, [])
+    train_ctc._warn_if_unstable(500, 400, None, [])
+    train_ctc._warn_if_unstable(50, 40, torch.float16, [])   # too early to tell
+    assert capsys.readouterr().out == ""
