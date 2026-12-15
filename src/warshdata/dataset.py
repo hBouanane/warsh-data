@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import collections
 import json
+import random
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -43,6 +44,9 @@ MIN_MATCH = 0.90
 
 #: The model's input window.  Joins stop before exceeding it.
 MAX_SECONDS = 30.0
+
+#: Fixed, so two builds of the same corpus choose the same joins.
+_JOIN_SEED = 20251215
 
 
 @dataclass
@@ -231,10 +235,17 @@ def build_examples(index, rows: Sequence[Dict[str, Any]],
     singles = len(out)
     budget = int(singles * joins_per_single)
     runs = join_runs(rows, max_seconds, max_parts)
-    # Evenly spaced rather than the first N: taking the head would draw every
-    # join from the reciters that sort first.
-    step = max(1, len(runs) // budget) if budget else len(runs) + 1
-    for run in runs[::step][:budget]:
+
+    # Shuffled before the budget is applied, with a fixed seed so the set is
+    # the same on a later run. Striding was tried and is wrong: the step is
+    # len(runs) // budget, which is 1 whenever the budget exceeds half the
+    # candidates, so it silently became "take the first N" -- and the list is
+    # ordered by source, so the reciters sorting last got no joined clips at
+    # all. Measured, three of twelve training voices never once heard a pause
+    # mid-clip, which is the single thing these examples exist to teach.
+    runs = list(runs)
+    random.Random(_JOIN_SEED).shuffle(runs)
+    for run in runs[:budget]:
         phonemes = _phonemes_for(index, run)
         if not phonemes:
             continue

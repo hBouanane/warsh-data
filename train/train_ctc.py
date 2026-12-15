@@ -492,6 +492,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--sort-by-length", action="store_true", default=True,
                         help="batch similar lengths together, capping peak memory")
     parser.add_argument("--eval-every", type=int, default=1000)
+    parser.add_argument("--log-every", type=int, default=50)
     parser.add_argument("--limit", type=int, default=0,
                         help="use only N training clips, for a smoke test")
     args = parser.parse_args(argv)
@@ -585,7 +586,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 schedule.step()
                 step += 1
 
-                if step % 50 == 0:
+                if step % args.log_every == 0:
                     elapsed = time.time() - started
                     print(f"  epoch {epoch} step {step}/{steps}  "
                           f"loss {np.mean(running[-200:]):.3f}  "

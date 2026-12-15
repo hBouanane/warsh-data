@@ -197,3 +197,35 @@ def test_splits_round_trip_through_disk(tmp_path):
     assert rows[0]["phonemes"] == "b a:"
     assert rows[0]["inner_pauses"] == [2.0]
     assert rows[0]["segment_ids"] == ["a"]
+
+
+def test_every_reciter_gets_joined_clips():
+    """The bug this caught was silent and systematic.
+
+    The budget was applied by striding -- step = len(runs) // budget -- which
+    is 1 whenever the budget exceeds half the candidates, so it became "take
+    the first N" over a list ordered by source. Three of twelve training
+    voices ended up with no joined clips at all, and those are precisely the
+    voices for which "a pause means the end of the audio" would go
+    uncorrected.
+    """
+    index = FakeIndex()
+    rows = []
+    for n, slug in enumerate(["first", "middle", "last"]):
+        rows += [row(f"{slug}{i}", reciter=slug, source=f"{slug}/001",
+                     index=i, start=i, end=i + 1, seconds=2.0)
+                 for i in range(30)]
+
+    examples = D.build_examples(index, rows, joins_per_single=1.0)
+    joined = {e.reciter_slug for e in examples if e.joined}
+    assert joined == {"first", "middle", "last"}, f"missing: {joined}"
+
+
+def test_the_same_joins_are_chosen_on_a_second_build():
+    """Two builds of one corpus must agree, or an experiment cannot be
+    repeated against the data it was run on."""
+    rows = [row(f"a{i}", index=i, start=i, end=i + 1, seconds=2.0)
+            for i in range(40)]
+    first = D.build_examples(FakeIndex(), rows, joins_per_single=0.5)
+    second = D.build_examples(FakeIndex(), rows, joins_per_single=0.5)
+    assert [e.example_id for e in first] == [e.example_id for e in second]
