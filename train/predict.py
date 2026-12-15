@@ -1,0 +1,300 @@
+"""Run a checkpoint on audio and show what it heard against what was expected.
+
+This is the first half of the error detector, and the quickest way to find out
+whether a training run produced anything useful. The model transcribes
+phonemes; the reference says which phonemes the text calls for; the difference
+between them is the mistake.
+
+Three ways in:
+
+    # your own recording, against a span of the Qur'an you name
+    python train/predict.py --model out/model/best --audio me.wav --ref 112:1-112:4
+
+    # a segment from the corpus, reference looked up automatically
+    python train/predict.py --model out/model/best --segment abdelaziz-sheim__112__0001
+
+    # a sample of the held-out split, to see how a run is really doing
+    python train/predict.py --model Haitam03/warsh-ctc-v1 --split val -n 10
+
+With no reference the transcript is printed on its own, which is all you can
+say about audio whose text you have not named.
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import json
+import sys
+from pathlib import Path
+from typing import List, Optional, Sequence, Tuple
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from train_ctc import SAMPLE_RATE, Vocab, per  # noqa: E402
+
+
+def load_model(source: str):
+    """A local checkpoint directory or a Hub repo id, with its vocabulary.
+
+    The vocabulary travels with the weights because the two are meaningless
+    apart: a phoneme is an index into whatever list was used at training
+    time, and reading a checkpoint against a different list would decode to
+    plausible nonsense rather than fail.
+    """
+    from transformers import AutoFeatureExtractor, AutoModelForCTC
+
+    path = Path(source)
+    if path.is_dir():
+        vocab_file = path / "vocab.json"
+    else:
+        from huggingface_hub import hf_hub_download
+
+        vocab_file = Path(hf_hub_download(source, "vocab.json"))
+
+    vocab = Vocab(json.loads(Path(vocab_file).read_text(encoding="utf-8")))
+    model = AutoModelForCTC.from_pretrained(source)
+    model.eval()
+
+    # Newer checkpoints carry their own extractor. Older ones do not, and
+    # config._name_or_path then points at the checkpoint itself rather than
+    # at the base model -- so the base is read from metrics.json, which the
+    # trainer records for exactly this.
+    try:
+        extractor = AutoFeatureExtractor.from_pretrained(source)
+    except Exception:
+        base = ""
+        if path.is_dir() and (path / "metrics.json").exists():
+            base = json.loads(
+                (path / "metrics.json").read_text(encoding="utf-8")
+            ).get("base_model", "")
+        base = base or "facebook/w2v-bert-2.0"
+        print(f"  (no extractor in the checkpoint; using {base})")
+        extractor = AutoFeatureExtractor.from_pretrained(base)
+    return model, vocab, extractor
+
+
+def read_audio(path: Path) -> np.ndarray:
+    """Mono 16 kHz float32, whatever came in."""
+    import soundfile as sf
+
+    wave, rate = sf.read(str(path), dtype="float32", always_2d=True)
+    wave = wave.mean(axis=1)
+    if rate != SAMPLE_RATE:
+        duration = wave.size / rate
+        target = int(duration * SAMPLE_RATE)
+        wave = np.interp(np.linspace(0, wave.size - 1, target),
+                         np.arange(wave.size), wave).astype(np.float32)
+    return wave
+
+
+def transcribe(model, vocab: Vocab, extractor, wave: np.ndarray,
+               device: str = "cpu") -> str:
+    import torch
+
+    features = extractor([wave], sampling_rate=SAMPLE_RATE,
+                         return_tensors="pt")
+    features = {k: v.to(device) for k, v in features.items()}
+    with torch.no_grad():
+        logits = model(**features).logits
+    return vocab.decode(logits.argmax(-1)[0].cpu().tolist())
+
+
+# --------------------------------------------------------------------------
+# Comparing
+
+
+def differences(expected: str, heard: str) -> List[str]:
+    """Phoneme-level edits, described in the terms an error would be reported.
+
+    Compared as sequences of phonemes rather than characters: a substitution
+    of ``rˤrˤ`` for ``r`` is one sound wrong, not four, and scoring it as four
+    would make every geminate look like a disaster.
+    """
+    want, got = expected.split(), heard.split()
+    out = []
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
+            a=want, b=got, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        if tag == "replace":
+            out.append(f"at {i1}: said {' '.join(got[j1:j2])!r}, "
+                       f"expected {' '.join(want[i1:i2])!r}")
+        elif tag == "delete":
+            out.append(f"at {i1}: dropped {' '.join(want[i1:i2])!r}")
+        elif tag == "insert":
+            out.append(f"at {i1}: added {' '.join(got[j1:j2])!r}")
+    return out
+
+
+def show(title: str, heard: str, expected: Optional[str] = None,
+         arabic: Optional[str] = None, seconds: Optional[float] = None,
+         max_diffs: int = 8) -> Optional[float]:
+    print(f"\n{title}" + (f"   {seconds:.1f}s" if seconds else ""))
+    if arabic:
+        print(f"  text      {arabic}")
+    print(f"  heard     {heard or '(nothing)'}")
+    if not expected:
+        return None
+
+    print(f"  expected  {expected}")
+    score = 1.0 - per(expected, heard)
+    print(f"  match     {score:.3f}")
+    edits = differences(expected, heard)
+    if not edits:
+        print("  identical")
+    else:
+        for edit in edits[:max_diffs]:
+            print(f"    - {edit}")
+        if len(edits) > max_diffs:
+            print(f"    ... {len(edits) - max_diffs} more")
+    return score
+
+
+# --------------------------------------------------------------------------
+# Sources of audio
+
+
+def from_split(data_dir: Path, split: str, n: int, seed: int):
+    import random
+
+    rows = []
+    with (Path(data_dir) / f"{split}.jsonl").open(encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if line:
+                rows.append(json.loads(line))
+    random.Random(seed).shuffle(rows)
+    return rows[:n]
+
+
+def arabic_for(row: dict) -> Optional[str]:
+    """The reference text for a row's word span, for reading alongside.
+
+    Looked up rather than stored: the splits carry phonemes, which is what
+    training uses, and the Arabic is only ever for a human to read.
+    """
+    try:
+        from warshdata import quran
+    except ImportError:
+        return None
+    if row.get("surah_number") is None or row.get("ref_start") is None:
+        return None
+    try:
+        text = _quran_text()
+        return text[row["surah_number"]].label(row["ref_start"], row["ref_end"])
+    except Exception:
+        return None
+
+
+_TEXT = None
+
+
+def _quran_text():
+    global _TEXT
+    if _TEXT is None:
+        from warshdata import quran
+
+        _TEXT = quran.load()
+    return _TEXT
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", required=True,
+                        help="checkpoint directory or Hugging Face repo id")
+    parser.add_argument("--audio", help="a local audio file to transcribe")
+    parser.add_argument("--ref", help="the span it should be, e.g. 112:1-112:4")
+    parser.add_argument("--segment", help="a segment id from the corpus")
+    parser.add_argument("--split", choices=("train", "val", "test"),
+                        help="sample from a built split")
+    parser.add_argument("--data", default="out/dataset")
+    parser.add_argument("--repo", default="Haitam03/warsh-v3")
+    parser.add_argument("--local", help="pulled shards, to avoid the network")
+    parser.add_argument("-n", type=int, default=5)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--device", default=None)
+    args = parser.parse_args(argv)
+
+    import torch
+
+    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    model, vocab, extractor = load_model(args.model)
+    model.to(device)
+    print(f"model: {args.model}   {len(vocab)} symbols   device: {device}")
+
+    # --- a file on disk ---------------------------------------------------
+    if args.audio:
+        wave = read_audio(Path(args.audio))
+        heard = transcribe(model, vocab, extractor, wave, device)
+        expected = arabic = None
+        if args.ref:
+            from warshdata.phonemes import PhonemeIndex
+
+            import quranic_phonemizer as qp
+            import collections
+
+            phonemizer = qp.Phonemizer(riwayah="warsh")
+            result = phonemizer.analyse(args.ref)
+            by_word = collections.defaultdict(list)
+            for sound in result.sounds:
+                by_word[sound.word_id.value].append(sound.token)
+            expected = " ".join(t for w in result.words
+                                for t in by_word[w.id.value])
+            arabic = " ".join(w.text for w in result.words)
+        show(Path(args.audio).name, heard, expected, arabic,
+             wave.size / SAMPLE_RATE)
+        return 0
+
+    # --- clips from the corpus -------------------------------------------
+    from train_ctc import Clip, ClipStore
+
+    store = ClipStore(args.repo, Path(args.local) if args.local else None)
+
+    if args.segment:
+        reciter, surah, _ordinal = args.segment.split("__")
+        rows = [{"example_id": args.segment, "segment_ids": [args.segment],
+                 "source_id": f"{reciter}/{surah}", "reciter_slug": reciter,
+                 "seconds": 0.0, "phonemes": None}]
+        for split in ("train", "val", "test"):
+            path = Path(args.data) / f"{split}.jsonl"
+            if not path.exists():
+                continue
+            with path.open(encoding="utf-8") as fh:
+                for line in fh:
+                    row = json.loads(line)
+                    if row["example_id"] == args.segment:
+                        rows = [row]
+                        break
+    elif args.split:
+        rows = from_split(Path(args.data), args.split, args.n, args.seed)
+    else:
+        parser.error("give one of --audio, --segment or --split")
+        return 2
+
+    scores = []
+    for row in rows:
+        clip = Clip(row["example_id"], row["segment_ids"], row["source_id"],
+                    row.get("reciter_slug", "?"), row.get("seconds", 0.0),
+                    row.get("phonemes") or "")
+        wave = store.waveform(clip)
+        if wave is None:
+            print(f"\n{clip.example_id}: no audio")
+            continue
+        heard = transcribe(model, vocab, extractor, wave, device)
+        score = show(clip.example_id, heard, row.get("phonemes"),
+                     arabic_for(row), wave.size / SAMPLE_RATE)
+        if score is not None:
+            scores.append(score)
+
+    if len(scores) > 1:
+        print(f"\nmean match over {len(scores)} clips: {np.mean(scores):.3f}")
+        print("Note this is transcription of correct recitation. It says "
+              "nothing\nabout whether a mistake would be detected -- for that "
+              "the audio has to\ncontain one.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

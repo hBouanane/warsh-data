@@ -435,7 +435,8 @@ class Checkpoints:
 
     def save(self, model, vocab: Vocab, step: int, score: float,
              optimizer=None, schedule=None, scaler=None,
-             epoch: int = 0, batch: int = 0) -> Optional[Path]:
+             epoch: int = 0, batch: int = 0, extractor=None,
+             base_model: str = "") -> Optional[Path]:
         """Write a checkpoint if it earns a place; prune the rest."""
         import torch
 
@@ -448,8 +449,20 @@ class Checkpoints:
         (path / "vocab.json").write_text(
             json.dumps(vocab.tokens, ensure_ascii=False), encoding="utf-8")
         (path / "metrics.json").write_text(
-            json.dumps({"per": score, "step": step, "epoch": epoch},
-                       indent=1), encoding="utf-8")
+            json.dumps({"per": score, "step": step, "epoch": epoch,
+                        "base_model": base_model}, indent=1),
+            encoding="utf-8")
+
+        # The feature extractor goes in with the weights. It is not part of
+        # the model, but a checkpoint without it cannot be run: the encoder
+        # was trained on features computed one particular way, and the
+        # checkpoint's own config points at itself rather than at the base
+        # model, so there is nothing to recover it from afterwards.
+        if extractor is not None:
+            try:
+                extractor.save_pretrained(path)
+            except Exception as exc:
+                print(f"  (could not save the feature extractor: {exc})")
 
         # Separate from the weights: resuming needs it, inference does not,
         # and it is several times the size of the model.
@@ -932,9 +945,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
                 if args.eval_every and step % args.eval_every == 0:
                     scores = evaluate(model, val_loader, vocab, device, 400)
-                    saved = checkpoints.save(model, vocab, step, scores["per"],
-                                             optimizer, schedule, scaler,
-                                             epoch, batch=i + 1)
+                    saved = checkpoints.save(
+                        model, vocab, step, scores["per"], optimizer,
+                        schedule, scaler, epoch, batch=i + 1,
+                        extractor=processor, base_model=args.model)
                     print(f"  >> val PER {scores['per']:.4f} on "
                           f"{scores['clips']} clips"
                           + (f"  saved {saved.name}" if saved else ""),
@@ -945,9 +959,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         scores = evaluate(model, val_loader, vocab, device)
         # Epoch finished, so the next one starts from its own beginning.
-        saved = checkpoints.save(model, vocab, step, scores["per"],
-                                 optimizer, schedule, scaler, epoch + 1,
-                                 batch=0)
+        saved = checkpoints.save(
+            model, vocab, step, scores["per"], optimizer, schedule, scaler,
+            epoch + 1, batch=0, extractor=processor, base_model=args.model)
         print(f"epoch {epoch} done: val PER {scores['per']:.4f}"
               + (f"  saved {saved.name}" if saved else ""), flush=True)
         tracker.log({"val/per_full": scores["per"], "val/epoch": epoch},

@@ -491,3 +491,42 @@ def test_the_batch_index_is_written_into_the_checkpoint(tmp_path):
                        optimizer=optimizer, epoch=2, batch=137)
     state = torch.load(path / "trainer_state.pt", weights_only=False)
     assert state["epoch"] == 2 and state["batch"] == 137
+
+
+def test_the_checkpoint_carries_its_feature_extractor(tmp_path):
+    """A checkpoint without one cannot be run. The encoder was trained on
+    features computed a particular way, and the checkpoint's own config
+    points at the checkpoint directory rather than at the base model -- so
+    after the training machine is gone there is nothing to recover it from.
+    Anyone downloading the pushed model hits the same wall.
+    """
+    class FakeExtractor:
+        def __init__(self):
+            self.saved_to = None
+
+        def save_pretrained(self, path):
+            self.saved_to = path
+            (Path(path) / "preprocessor_config.json").write_text("{}")
+
+    from pathlib import Path
+
+    extractor = FakeExtractor()
+    keeper = train_ctc.Checkpoints(tmp_path, keep=1)
+    path = keeper.save(FakeModel(), Vocab(["a"]), 100, 0.3,
+                       extractor=extractor, base_model="facebook/w2v-bert-2.0")
+
+    assert (path / "preprocessor_config.json").exists()
+    meta = json.loads((path / "metrics.json").read_text(encoding="utf-8"))
+    assert meta["base_model"] == "facebook/w2v-bert-2.0", (
+        "recorded so an older checkpoint can still be recovered")
+
+
+def test_a_failing_extractor_save_does_not_lose_the_checkpoint(tmp_path, capsys):
+    class Broken:
+        def save_pretrained(self, path):
+            raise OSError("disk full")
+
+    keeper = train_ctc.Checkpoints(tmp_path, keep=1)
+    path = keeper.save(FakeModel(), Vocab(["a"]), 100, 0.3, extractor=Broken())
+    assert path is not None and (path / "model.safetensors").exists()
+    assert "could not save the feature extractor" in capsys.readouterr().out
