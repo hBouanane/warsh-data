@@ -301,6 +301,12 @@ class LengthBucketSampler:
         self.shuffle = shuffle
         self.seed = seed
         self.epoch = 0
+        #: Batches to drop from the front of the next epoch, for resuming
+        #: mid-epoch. Applied here rather than by skipping inside the loop,
+        #: because a skipped batch in the loop still fetches its audio -- on
+        #: a corpus streamed from the Hub that is most of the cost of running
+        #: it for real.
+        self.skip = 0
 
     def __len__(self) -> int:
         return max(1, len(self.lengths) // self.batch_size)
@@ -321,6 +327,9 @@ class LengthBucketSampler:
                     batches.append(batch)
         if self.shuffle:
             rng.shuffle(batches)
+        if self.skip:
+            batches = batches[self.skip:]
+            self.skip = 0          # one epoch only
         return iter(batches)
 
 
@@ -426,7 +435,7 @@ class Checkpoints:
 
     def save(self, model, vocab: Vocab, step: int, score: float,
              optimizer=None, schedule=None, scaler=None,
-             epoch: int = 0) -> Optional[Path]:
+             epoch: int = 0, batch: int = 0) -> Optional[Path]:
         """Write a checkpoint if it earns a place; prune the rest."""
         import torch
 
@@ -449,7 +458,7 @@ class Checkpoints:
                 "optimizer": optimizer.state_dict(),
                 "schedule": schedule.state_dict() if schedule else None,
                 "scaler": scaler.state_dict() if scaler else None,
-                "step": step, "epoch": epoch, "per": score,
+                "step": step, "epoch": epoch, "batch": batch, "per": score,
                 "early_head": getattr(model, "early_head", None) and
                               model.early_head.state_dict(),
             }, path / "trainer_state.pt")
@@ -810,15 +819,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                               private=args.private)
     step = 0
     first_epoch = 0
+    skip_batches = 0
 
     if args.resume:
         resume_from = (checkpoints.latest() if args.resume == "auto"
                        else Path(args.resume))
         if resume_from and (resume_from / "trainer_state.pt").exists():
-            step, first_epoch = _resume(model, optimizer, schedule, scaler,
-                                        resume_from, device)
-            print(f"resumed from {resume_from} at step {step}, "
-                  f"epoch {first_epoch}", flush=True)
+            step, first_epoch, skip_batches = _resume(
+                model, optimizer, schedule, scaler, resume_from, device)
+            # The sampler is seeded by (seed, epoch), so an epoch's batch
+            # order is reproducible and a prefix can be dropped to land where
+            # the run stopped. Without this a stop late in a long epoch
+            # repeats nearly all of it.
+            train_sampler.skip = skip_batches
+            print(f"resumed from {resume_from} at step {step}, epoch "
+                  f"{first_epoch}, skipping {skip_batches} batch(es) already "
+                  f"seen this epoch", flush=True)
         else:
             print(f"nothing to resume from in {out_dir}; starting fresh",
                   flush=True)
@@ -917,7 +933,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if args.eval_every and step % args.eval_every == 0:
                     scores = evaluate(model, val_loader, vocab, device, 400)
                     saved = checkpoints.save(model, vocab, step, scores["per"],
-                                             optimizer, schedule, scaler, epoch)
+                                             optimizer, schedule, scaler,
+                                             epoch, batch=i + 1)
                     print(f"  >> val PER {scores['per']:.4f} on "
                           f"{scores['clips']} clips"
                           + (f"  saved {saved.name}" if saved else ""),
@@ -927,8 +944,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                 step=step)
 
         scores = evaluate(model, val_loader, vocab, device)
+        # Epoch finished, so the next one starts from its own beginning.
         saved = checkpoints.save(model, vocab, step, scores["per"],
-                                 optimizer, schedule, scaler, epoch + 1)
+                                 optimizer, schedule, scaler, epoch + 1,
+                                 batch=0)
         print(f"epoch {epoch} done: val PER {scores['per']:.4f}"
               + (f"  saved {saved.name}" if saved else ""), flush=True)
         tracker.log({"val/per_full": scores["per"], "val/epoch": epoch},
@@ -1046,7 +1065,8 @@ def _resume(model, optimizer, schedule, scaler, path: Path, device):
         scaler.load_state_dict(state["scaler"])
     if state.get("early_head") and hasattr(model, "early_head"):
         model.early_head.load_state_dict(state["early_head"])
-    return state.get("step", 0), state.get("epoch", 0)
+    return (state.get("step", 0), state.get("epoch", 0),
+            state.get("batch", 0))
 
 
 def _ctc_loss(logits, labels, attention_mask=None):

@@ -160,11 +160,28 @@ from the middle. `--keep 3` (the default) holds the three best by validation
 PER and prunes the rest. `best.json` always names the current best, since the
 directory name moves with the step.
 
-**Resume properly.** `--resume` picks up the latest checkpoint in `--out`,
-restoring the optimiser moments, the schedule position and the AMP scaler —
-not only the weights. Dropping those restarts the learning rate and the
+**Resume properly.** `--resume` picks up the latest checkpoint in `--out` and
+restores:
+
+| | |
+|---|---|
+| model weights | and the early head's |
+| AdamW moments | the per-parameter momentum and variance |
+| scheduler position | **which is the learning rate** |
+| AMP grad scaler | its loss scale |
+| epoch **and batch** | so a long epoch is not repeated |
+
+Dropping the moments and the schedule restarts the learning rate and the
 momentum from nothing, which makes a resumed run quietly worse than an
-uninterrupted one.
+uninterrupted one — the loss recovers after a while, and nothing says why it
+dipped.
+
+The batch index matters once an epoch takes hours: resuming at the start of
+the epoch it died in repeats everything done so far. The sampler is seeded by
+`(seed, epoch)`, so an epoch's batch order is reproducible and the prefix is
+dropped at the sampler rather than skipped inside the loop — a batch skipped
+in the loop still fetches its audio, which on a streamed corpus is most of
+the cost of running it for real.
 
 ```bash
 !cd warsh-data && python train/train_ctc.py --data out/dataset --out out/model --resume

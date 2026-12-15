@@ -452,3 +452,42 @@ def test_no_warning_when_fp16_is_behaving_or_unused(capsys):
     train_ctc._warn_if_unstable(500, 400, None, [])
     train_ctc._warn_if_unstable(50, 40, torch.float16, [])   # too early to tell
     assert capsys.readouterr().out == ""
+
+
+def test_a_resumed_epoch_skips_what_it_already_saw():
+    """Resuming at the start of the epoch it died in repeats everything done
+    so far. With a twelve-hour epoch and a VM stopped between runs to save
+    money, that is most of a day redone per stop."""
+    lengths = [float(i % 20 + 1) for i in range(400)]
+    sampler = train_ctc.LengthBucketSampler(lengths, batch_size=8, seed=1)
+    sampler.epoch = 3
+
+    full = list(iter(sampler))
+    sampler.epoch = 3
+    sampler.skip = 10
+    resumed = list(iter(sampler))
+
+    assert len(resumed) == len(full) - 10
+    assert resumed == full[10:], "the order must be the same, just shorter"
+
+
+def test_the_skip_applies_to_one_epoch_only():
+    """It describes where a particular epoch was interrupted. Left set, every
+    later epoch would silently lose its first batches."""
+    sampler = train_ctc.LengthBucketSampler([1.0] * 200, batch_size=8, seed=1)
+    sampler.skip = 5
+    first = list(iter(sampler))
+    assert sampler.skip == 0
+    second = list(iter(sampler))
+    assert len(second) == len(first) + 5
+
+
+def test_the_batch_index_is_written_into_the_checkpoint(tmp_path):
+    torch = pytest.importorskip("torch")
+
+    optimizer = torch.optim.AdamW([torch.nn.Parameter(torch.zeros(2))], lr=1e-4)
+    keeper = train_ctc.Checkpoints(tmp_path, keep=1)
+    path = keeper.save(FakeModel(), Vocab(["a"]), 500, 0.3,
+                       optimizer=optimizer, epoch=2, batch=137)
+    state = torch.load(path / "trainer_state.pt", weights_only=False)
+    assert state["epoch"] == 2 and state["batch"] == 137
