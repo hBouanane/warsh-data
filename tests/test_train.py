@@ -305,3 +305,41 @@ def test_out_of_memory_guidance_names_the_flags_to_change(tmp_path):
     assert "OutOfMemoryError" in source, "OOM must be caught, not fatal"
     assert "--batch-size" in source and "--grad-checkpointing" in source, (
         "the error should name the flags that fix it")
+
+
+def test_the_same_directory_is_never_kept_twice(tmp_path):
+    """The end-of-epoch evaluation can land on the step the periodic one just
+    used. Appending blindly put one checkpoint in the list twice and cost a
+    slot out of three, so a genuinely good earlier checkpoint got pruned to
+    make room for a duplicate."""
+    keeper = train_ctc.Checkpoints(tmp_path, keep=3)
+    model, vocab = FakeModel(), Vocab(["a"])
+    keeper.save(model, vocab, 100, 0.50)
+    keeper.save(model, vocab, 200, 0.40)
+    keeper.save(model, vocab, 200, 0.35)      # same step, better score
+
+    paths = [p.name for _s, _st, p in keeper.best]
+    assert len(paths) == len(set(paths)), f"duplicate entries: {paths}"
+    assert keeper.best_score == 0.35
+    assert len(keeper.best) == 2
+
+
+def test_bf16_is_chosen_only_where_it_is_native():
+    """is_bf16_supported() answers True on pre-Ampere cards on the strength of
+    emulated bf16, which runs and is slower than fp16. The segmenter in this
+    repo already decides it by compute capability; the trainer must agree."""
+    import inspect
+
+    source = inspect.getsource(train_ctc._autocast_dtype)
+    assert "including_emulation=False" in source
+    assert "get_device_capability" in source, "needs a fallback on old torch"
+    assert train_ctc._autocast_dtype("cpu") is None
+
+
+def test_the_grad_scaler_follows_the_dtype():
+    """A scaler exists for fp16's narrow exponent range. Under bf16 it only
+    costs skipped steps."""
+    import inspect
+
+    source = inspect.getsource(train_ctc.main)
+    assert "enabled=amp_dtype is torch.float16" in source

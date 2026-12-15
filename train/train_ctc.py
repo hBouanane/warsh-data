@@ -451,7 +451,11 @@ class Checkpoints:
                               model.early_head.state_dict(),
             }, path / "trainer_state.pt")
 
-        self.best = sorted(self.best + [(score, step, path)])
+        # Keyed by directory, because the end-of-epoch evaluation can land on
+        # the same step the periodic one just used. Appending blindly put the
+        # same checkpoint in the list twice and cost a slot out of three.
+        kept = [entry for entry in self.best if entry[2] != path]
+        self.best = sorted(kept + [(score, step, path)])
         for _score, _step, stale in self.best[self.keep:]:
             shutil.rmtree(stale, ignore_errors=True)
         self.best = self.best[: self.keep]
@@ -730,7 +734,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr,
                                   weight_decay=0.01)
     schedule = get_linear_schedule_with_warmup(optimizer, args.warmup, steps)
-    scaler = torch.amp.GradScaler("cuda", enabled=device == "cuda")
+    amp_dtype = _autocast_dtype(device)
+    # The scaler exists for fp16's narrow range; bf16 has float32's exponent
+    # and needs none, and enabling it there only costs skipped steps.
+    scaler = torch.amp.GradScaler("cuda", enabled=amp_dtype is torch.float16)
+    if amp_dtype is not None:
+        print(f"autocast: {str(amp_dtype).split('.')[-1]}"
+              + ("  (scaler on)" if scaler.is_enabled() else ""))
 
     out_dir = Path(args.out)
     checkpoints = Checkpoints(out_dir, keep=args.keep, repo_id=args.push,
@@ -754,7 +764,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
               f"best PER {checkpoints.best_score:.4f}", flush=True)
 
     started = time.time()
-    oom = 0
+    oom = nan_losses = 0
 
     for epoch in range(first_epoch, args.epochs):
         train_set.epoch = epoch
@@ -767,7 +777,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             features = {k: v.to(device) for k, v in features.items()}
 
             try:
-                with torch.amp.autocast("cuda", enabled=device == "cuda"):
+                with torch.amp.autocast("cuda", dtype=amp_dtype,
+                                        enabled=amp_dtype is not None):
                     output = model(**features)
                     loss = output.loss
                     if args.early_head_layer and getattr(model, "_captured", None):
@@ -800,7 +811,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     print(f"  skipped {oom} batch(es) for memory", flush=True)
                 continue
 
-            running.append(float(loss) * args.accum)
+            value = float(loss) * args.accum
+            if value != value:
+                # NaN. Under fp16 a clip too short for its label after
+                # downsampling produces one, and the grad scaler correctly
+                # skips that step -- but a single NaN in the running mean
+                # makes every reported loss NaN thereafter, so the one number
+                # anyone watches stops saying anything. Counted instead.
+                nan_losses += 1
+            else:
+                running.append(value)
 
             if (i + 1) % args.accum == 0:
                 scaler.unscale_(optimizer)
@@ -813,9 +833,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
                 if step % args.log_every == 0:
                     elapsed = time.time() - started
+                    recent = running[-200:]
+                    shown = f"{np.mean(recent):.3f}" if recent else "n/a"
+                    note = f"  ({nan_losses} nan)" if nan_losses else ""
                     print(f"  epoch {epoch} step {step}/{steps}  "
-                          f"loss {np.mean(running[-200:]):.3f}  "
-                          f"{elapsed/60:.0f}m", flush=True)
+                          f"loss {shown}{note}  {elapsed/60:.0f}m", flush=True)
 
                 if args.eval_every and step % args.eval_every == 0:
                     scores = evaluate(model, val_loader, vocab, device, 400)
@@ -835,6 +857,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print("")
     if oom:
         print(f"skipped {oom} batch(es) for memory")
+    if nan_losses:
+        print(f"{nan_losses} batch(es) gave a non-finite loss and were skipped "
+              f"by the grad scaler")
     print(f"kept {len(checkpoints.best)} checkpoint(s) in {out_dir}:")
     for score, at, path in checkpoints.best:
         print(f"  {path.name}   val PER {score:.4f}")
@@ -843,6 +868,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         url = checkpoints.push(vocab, notes=f"Trained from `{args.model}`.")
         print(f"pushed best to {url}")
     return 0
+
+
+def _autocast_dtype(device: str):
+    """bfloat16 where the card has it, float16 otherwise, None on CPU.
+
+    fp16's exponent range is narrow enough that a transformer's attention can
+    overflow to inf and then NaN; the grad scaler skips those steps, so the
+    run survives but the work is thrown away. bf16 has float32's range and
+    does not.
+
+    ``torch.cuda.is_bf16_supported()`` alone will not do: on pre-Ampere cards
+    it answers True on the strength of *emulated* bf16, which runs and is far
+    slower than fp16. The compute capability is the honest test, and this
+    repo already decides it the same way in the segmenter.
+    """
+    import torch
+
+    if device != "cuda":
+        return None
+    try:
+        if torch.cuda.is_bf16_supported(including_emulation=False):
+            return torch.bfloat16
+    except TypeError:
+        major, _minor = torch.cuda.get_device_capability()
+        if major >= 8:
+            return torch.bfloat16
+    return torch.float16
 
 
 def _resume(model, optimizer, schedule, scaler, path: Path, device):
