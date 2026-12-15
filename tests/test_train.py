@@ -412,3 +412,16 @@ def test_eight_bit_adam_falls_back_when_unavailable(monkeypatch, capsys):
     opt = train_ctc.build_optimizer(model, 1e-4, adam8bit=True)
     assert isinstance(opt, torch.optim.AdamW)
     assert "bitsandbytes not installed" in capsys.readouterr().out
+
+
+def test_precision_can_be_forced(monkeypatch):
+    """`auto` is right most of the time, but a T4 has no native bf16 and fp16
+    can return a non-finite loss on a large fraction of batches. fp32 costs
+    memory and speed and is the fallback that always works, so it has to be
+    reachable without editing the script."""
+    torch = pytest.importorskip("torch")
+
+    assert train_ctc._autocast_dtype("cuda", "fp32") is None
+    assert train_ctc._autocast_dtype("cuda", "fp16") is torch.float16
+    assert train_ctc._autocast_dtype("cuda", "bf16") is torch.bfloat16
+    assert train_ctc._autocast_dtype("cpu", "bf16") is None, "cpu has no autocast here"

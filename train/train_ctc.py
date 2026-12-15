@@ -712,6 +712,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--no-augment", action="store_true")
     parser.add_argument("--grad-checkpointing", action="store_true",
                         help="trade compute for memory on a small card")
+    parser.add_argument("--precision", default="auto",
+                        choices=("auto", "fp32", "fp16", "bf16"),
+                        help="auto picks bf16 where native, else fp16; fp32 "
+                             "is the fallback when the nan count is high")
     parser.add_argument("--add-adapter", action="store_true",
                         help="halve the frame rate with a fresh adapter; "
                              "costs stability in fp16")
@@ -794,13 +798,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         config={k: v for k, v in vars(args).items() if k != "wandb"},
     ).start()
 
-    amp_dtype = _autocast_dtype(device)
+    amp_dtype = _autocast_dtype(device, args.precision)
     # The scaler exists for fp16's narrow range; bf16 has float32's exponent
     # and needs none, and enabling it there only costs skipped steps.
     scaler = torch.amp.GradScaler("cuda", enabled=amp_dtype is torch.float16)
-    if amp_dtype is not None:
-        print(f"autocast: {str(amp_dtype).split('.')[-1]}"
-              + ("  (scaler on)" if scaler.is_enabled() else ""))
+    print(f"precision: {str(amp_dtype).split('.')[-1] if amp_dtype else 'fp32'}"
+          + ("  (grad scaler on)" if scaler.is_enabled() else ""))
 
     out_dir = Path(args.out)
     checkpoints = Checkpoints(out_dir, keep=args.keep, repo_id=args.push,
@@ -949,7 +952,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     return 0
 
 
-def _autocast_dtype(device: str):
+def _autocast_dtype(device: str, precision: str = "auto"):
     """bfloat16 where the card has it, float16 otherwise, None on CPU.
 
     fp16's exponent range is narrow enough that a transformer's attention can
@@ -964,8 +967,12 @@ def _autocast_dtype(device: str):
     """
     import torch
 
-    if device != "cuda":
+    if device != "cuda" or precision == "fp32":
         return None
+    if precision == "fp16":
+        return torch.float16
+    if precision == "bf16":
+        return torch.bfloat16
     try:
         if torch.cuda.is_bf16_supported(including_emulation=False):
             return torch.bfloat16
