@@ -33,9 +33,57 @@ def test_the_same_seed_gives_the_same_corruption(speech):
 
 
 def test_every_effect_can_be_switched_off(speech):
-    quiet = A.AugmentConfig(silence_prob=0, noise_prob=0, reverb_prob=0,
-                            speed_prob=0, gain_prob=0, band_prob=0, clip_prob=0)
-    assert np.array_equal(A.augment(speech, quiet, seed=1), speech)
+    """The probabilities are discovered rather than listed, so an effect
+    added later cannot quietly escape this: the hand-written version passed
+    until a codec and a breath fade were added, and then claimed audio was
+    untouched while two effects were still running."""
+    import dataclasses
+
+    off = {f.name: 0 for f in dataclasses.fields(A.AugmentConfig)
+           if f.name.endswith("_prob")}
+    assert len(off) >= 7, f"only found {sorted(off)}"
+    assert np.array_equal(A.augment(speech, A.AugmentConfig(**off), seed=1),
+                          speech)
+
+
+def test_the_new_effects_leave_usable_audio(speech):
+    """A codec round trip and a breath fade both rewrite the waveform, so
+    both can return something a model cannot consume."""
+    import random
+
+    for name, fn in (("codec", A.codec), ("breath_decay", A.breath_decay)):
+        out = fn(speech, random.Random(0))
+        assert out.dtype == np.float32, name
+        assert out.size == speech.size, f"{name} changed the length"
+        assert np.all(np.isfinite(out)), name
+        assert np.max(np.abs(out)) <= 1.0, name
+
+
+def test_breath_decay_attenuates_the_tail_and_keeps_the_head(speech):
+    """Attenuation, never removal: deleting part of the audio would leave the
+    label describing words that cannot be heard, and teach the model to
+    produce text from nothing -- the one failure a recitation checker must
+    not have."""
+    import random
+
+    out = A.breath_decay(speech, random.Random(0))
+    head = slice(0, speech.size // 5)
+    tail = slice(-speech.size // 10, None)
+    assert np.allclose(out[head], speech[head]), "the opening must be intact"
+    quieter = np.sqrt((out[tail] ** 2).mean()) / max(
+        np.sqrt((speech[tail] ** 2).mean()), 1e-9)
+    assert quieter < 0.95, "the tail should fade"
+    assert np.count_nonzero(out) > 0.99 * np.count_nonzero(speech), (
+        "nothing should be silenced outright")
+
+
+def test_codec_survives_a_missing_ffmpeg(monkeypatch, speech):
+    """A missing encoder should cost a weaker augmentation, not a dead run."""
+    import random
+    import shutil
+
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    assert np.array_equal(A.codec(speech, random.Random(0)), speech)
 
 
 def test_silence_is_padded_with_a_floor_not_with_zeros(speech):

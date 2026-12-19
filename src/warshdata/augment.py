@@ -22,12 +22,14 @@ from __future__ import annotations
 
 import random
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional, Sequence
 
 import numpy as np
 
 __all__ = ["AugmentConfig", "augment", "pad_silence", "add_noise", "reverb",
-           "change_speed", "apply_gain", "band_limit"]
+           "change_speed", "apply_gain", "band_limit", "codec",
+           "breath_decay"]
 
 SAMPLE_RATE = 16000
 
@@ -69,6 +71,14 @@ class AugmentConfig:
     #: Hard clipping, as from a gain-staged phone recording.
     clip_prob: float = 0.15
     clip_ceiling: tuple = (0.3, 0.9)
+
+    #: A real lossy codec, via ffmpeg. Kept below the others because it costs
+    #: two subprocesses per clip, which the data workers feel.
+    codec_prob: float = 0.35
+
+    #: Someone running out of breath towards the end of a phrase. Never seen
+    #: in the corpus, which is fifteen professionals.
+    breath_prob: float = 0.25
 
 
 def pad_silence(wave: np.ndarray, rng: random.Random,
@@ -211,11 +221,128 @@ def augment(wave: np.ndarray, config: AugmentConfig = None,
         out = add_noise(out, rng, config.snr_db, noise)
     if rng.random() < config.gain_prob:
         out = apply_gain(out, rng, config.gain_db)
+    if rng.random() < config.breath_prob:
+        out = breath_decay(out, rng)
     if rng.random() < config.clip_prob:
         ceiling = rng.uniform(*config.clip_ceiling)
         out = np.clip(out, -ceiling, ceiling)
+    # Last, because everything before it is what the microphone and the room
+    # did, and the codec is what happened to the recording afterwards.
+    if rng.random() < config.codec_prob:
+        out = codec(out, rng, sample_rate)
 
     peak = float(np.max(np.abs(out))) if out.size else 0.0
     if peak > 1.0:
         out = out / peak
     return out.astype(np.float32)
+
+#: Codecs a phone recording actually passes through. Opus is what a browser
+#: or a messaging app uses, AAC what a phone records to, MP3 what anything
+#: downloaded from the web has been through -- often more than once.
+CODECS = (("libopus", "ogg", (12, 32)),
+          ("aac", "m4a", (24, 64)),
+          ("libmp3lame", "mp3", (32, 96)))
+
+
+def codec(wave: np.ndarray, rng: random.Random,
+          sample_rate: int = SAMPLE_RATE,
+          codecs: Sequence = CODECS) -> np.ndarray:
+    """Encode and decode through a lossy codec, as real audio has been.
+
+    Band-limiting approximates the frequency response of a phone, but not
+    what a codec does: it discards whatever a psychoacoustic model thinks is
+    masked, and the artefacts it leaves are structured rather than a smooth
+    roll-off.  A model trained only on clean studio audio has never heard
+    them, and the corpus here is fifteen professional recordings.
+
+    Shelling out to ffmpeg rather than approximating it, because the point is
+    the real artefacts.  Returns the input unchanged if ffmpeg is missing or
+    fails -- a missing encoder should cost a weaker augmentation, not a dead
+    training run.
+    """
+    import shutil
+    import subprocess
+    import threading
+
+    if wave.size < 256 or not shutil.which("ffmpeg"):
+        return wave
+
+    name, container, bitrates = rng.choice(list(codecs))
+    bitrate = rng.randint(*bitrates)
+    pcm = (np.clip(wave, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+    quiet = ["-loglevel", "error", "-nostdin"]
+    raw_in = ["-f", "s16le", "-ar", str(sample_rate), "-ac", "1", "-i", "pipe:0"]
+
+    # Piped rather than written through temp files, which cost 400 ms a clip
+    # and the data workers cannot absorb that once per clip.
+    #
+    # stdin is fed from a thread, which is not optional. Writing it inline
+    # deadlocks: a few hundred KB of PCM overruns the 64 KB pipe buffer, the
+    # decoder blocks because nothing is draining *its* output, so it stops
+    # reading the encoder, so the encoder stops reading us, and the write
+    # never returns.
+    try:
+        encode = subprocess.Popen(
+            ["ffmpeg", *quiet, *raw_in, "-c:a", name, "-b:a", f"{bitrate}k",
+             "-f", container, "pipe:1"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL)
+        decode = subprocess.Popen(
+            ["ffmpeg", *quiet, "-i", "pipe:0", "-f", "s16le", "-ar",
+             str(sample_rate), "-ac", "1", "pipe:1"],
+            stdin=encode.stdout, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL)
+        encode.stdout.close()          # so the encoder sees the decoder exit
+
+        def feed():
+            try:
+                encode.stdin.write(pcm)
+                encode.stdin.close()
+            except Exception:
+                pass
+
+        writer = threading.Thread(target=feed, daemon=True)
+        writer.start()
+        out_bytes, _ = decode.communicate(timeout=30)
+        writer.join(timeout=5)
+        encode.wait(timeout=5)
+    except Exception:
+        for proc in ("encode", "decode"):
+            try:
+                locals()[proc].kill()
+            except Exception:
+                pass
+        return wave
+
+    if not out_bytes:
+        return wave
+    out = np.frombuffer(out_bytes, dtype="<i2").astype(np.float32) / 32767.0
+    # A codec may hand back a slightly different length. The label describes
+    # the speech, not the sample count, but a drifting length upsets the
+    # frame arithmetic, so it is trimmed or padded back.
+    if out.size > wave.size:
+        out = out[: wave.size]
+    elif out.size < wave.size:
+        out = np.pad(out, (0, wave.size - out.size))
+    return out.astype(np.float32)
+
+
+def breath_decay(wave: np.ndarray, rng: random.Random,
+                 floor_db: tuple = (-18.0, -4.0),
+                 onset: tuple = (0.4, 0.8)) -> np.ndarray:
+    """Fade the tail of a phrase, as someone running out of air does.
+
+    A learner who has not learned to manage breath gets quieter towards the
+    end of a phrase; a professional does not.  Attenuation rather than
+    silence, deliberately: removing part of the audio would leave the label
+    describing words that cannot be heard, and teach the model to produce
+    text from nothing -- which is the one failure a recitation checker must
+    not have.
+    """
+    if wave.size < 1024:
+        return wave
+    start = int(rng.uniform(*onset) * wave.size)
+    floor = 10 ** (rng.uniform(*floor_db) / 20)
+    envelope = np.ones(wave.size, dtype=np.float32)
+    envelope[start:] = np.linspace(1.0, floor, wave.size - start)
+    return (wave * envelope).astype(np.float32)

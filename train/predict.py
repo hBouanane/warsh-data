@@ -130,7 +130,14 @@ def differences(expected: str, heard: str) -> List[str]:
 
 def show(title: str, heard: str, expected: Optional[str] = None,
          arabic: Optional[str] = None, seconds: Optional[float] = None,
-         max_diffs: int = 8) -> Optional[float]:
+         max_diffs: int = 8) -> Optional[Tuple[float, float]]:
+    """Print both readings: every rule, and letters only.
+
+    Two numbers rather than one, because they answer different questions. A
+    gap between them is the interesting case: the letters were right and the
+    tajweed differed, which is a note rather than a mistake. Flags that
+    survive the tolerant view are the ones worth interrupting someone for.
+    """
     print(f"\n{title}" + (f"   {seconds:.1f}s" if seconds else ""))
     if arabic:
         print(f"  text      {arabic}")
@@ -139,17 +146,66 @@ def show(title: str, heard: str, expected: Optional[str] = None,
         return None
 
     print(f"  expected  {expected}")
-    score = 1.0 - per(expected, heard)
-    print(f"  match     {score:.3f}")
-    edits = differences(expected, heard)
-    if not edits:
-        print("  identical")
-    else:
+    results = []
+    for label, want, got in (("strict  ", expected, heard),
+                             ("tolerant", soften(expected), soften(heard))):
+        score = 1.0 - per(want, got)
+        edits = differences(want, got)
+        results.append(score)
+        mark = "clean" if not edits else f"{len(edits)} flag(s)"
+        print(f"  {label}  match {score:.3f}   {mark}")
         for edit in edits[:max_diffs]:
-            print(f"    - {edit}")
+            print(f"      - {edit}")
         if len(edits) > max_diffs:
-            print(f"    ... {len(edits) - max_diffs} more")
-    return score
+            print(f"      ... {len(edits) - max_diffs} more")
+
+    if results[1] > results[0]:
+        print("  -> the letters are right; the difference is tajweed")
+    return tuple(results)
+
+
+
+# --------------------------------------------------------------------------
+# Tolerance
+
+
+#: Sounds a tajweed rule produces from a plainer one. Folding them together
+#: answers a different question from the strict comparison: not "was this
+#: recited to the standard of the reciters in the corpus" but "were the
+#: letters right".
+#:
+#: A reciter who does not apply ikhfa says ``n`` where the reference has
+#: ``ŋ``. That is a real difference and the strict view should show it -- but
+#: for someone revising from memory it is not the error they are looking for,
+#: and flagging it on every other word is what makes a checker unusable.
+TOLERANT = {
+    "ŋ": "n", "ñ": "n",            # ikhfa, idgham with ghunna
+    "m̃": "m", "w̃": "w", "j̃": "j",  # ikhfa shafawi, iqlab, ghunna
+    "rˤ": "r", "rˤrˤ": "rr",        # tafkheem of raa
+    "lˤ": "l", "lˤlˤ": "ll",        # the heavy lam of the divine name
+    "aˤ:": "a:",                    # a fatha coloured by an emphatic
+    "ɛ:": "a:",                     # taqlil
+    "ʔ̞": "ʔ",                       # tashil
+    "Q": None,                      # qalqalah: a release, not a letter
+}
+
+#: Never folded. These look like the entries above and are not: ص ض ط ظ are
+#: letters in their own right, and collapsing them would tell a learner that
+#: ص and س are the same sound -- the opposite of what a checker is for.
+KEEP_DISTINCT = ("sˤ", "dˤ", "tˤ", "ðˤ", "sˤsˤ", "dˤdˤ", "tˤtˤ", "ðˤðˤ")
+
+
+def soften(phonemes: str) -> str:
+    """Rewrite a phoneme string in its tolerant form."""
+    out = []
+    for token in phonemes.split():
+        if token in KEEP_DISTINCT:
+            out.append(token)
+            continue
+        mapped = TOLERANT.get(token, token)
+        if mapped is not None:
+            out.append(mapped)
+    return " ".join(out)
 
 
 # --------------------------------------------------------------------------
@@ -283,13 +339,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"\n{clip.example_id}: no audio")
             continue
         heard = transcribe(model, vocab, extractor, wave, device)
-        score = show(clip.example_id, heard, row.get("phonemes"),
-                     arabic_for(row), wave.size / SAMPLE_RATE)
-        if score is not None:
-            scores.append(score)
+        result = show(clip.example_id, heard, row.get("phonemes"),
+                      arabic_for(row), wave.size / SAMPLE_RATE)
+        if result is not None:
+            scores.append(result)
 
     if len(scores) > 1:
-        print(f"\nmean match over {len(scores)} clips: {np.mean(scores):.3f}")
+        strict = np.mean([a for a, _b in scores])
+        tolerant = np.mean([b for _a, b in scores])
+        print(f"\nover {len(scores)} clips:  strict {strict:.3f}   "
+              f"tolerant {tolerant:.3f}")
         print("Note this is transcription of correct recitation. It says "
               "nothing\nabout whether a mistake would be detected -- for that "
               "the audio has to\ncontain one.")
