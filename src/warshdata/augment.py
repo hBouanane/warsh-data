@@ -154,10 +154,29 @@ def reverb(wave: np.ndarray, rng: random.Random, rt60: tuple = (0.1, 0.7),
         -6.9078 * np.arange(length) / length)
     tail /= np.sqrt(np.sum(tail ** 2)) or 1.0
 
-    wet_signal = np.convolve(wave, tail)[: wave.size]
+    wet_signal = _fft_convolve(wave, tail)[: wave.size]
     peak = float(np.max(np.abs(wet_signal))) or 1.0
     wet_signal = wet_signal / peak * (float(np.max(np.abs(wave))) or 1.0)
     return ((1.0 - mix) * wave + mix * wet_signal).astype(np.float32)
+
+
+def _fft_convolve(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """``np.convolve(a, b)``, by FFT.
+
+    Not only faster. ``np.convolve`` is direct, and numpy computes each of its
+    output samples with a BLAS dot product; OpenBLAS threads a dot product
+    longer than a few thousand, and a room's tail is up to 11,000 samples. So
+    a 30-second clip made half a million thread hand-offs. Alone that is under
+    a second. In several data-loader workers on one machine, each with a
+    thread per core, the hand-offs wait on each other: measured here, one
+    reverb went from 0.8 s to more than five minutes, and training stood
+    still with every core busy.
+    """
+    n = a.size + b.size - 1
+    size = 1 << max(0, (n - 1).bit_length())
+    out = np.fft.irfft(np.fft.rfft(a.astype(np.float64), size) *
+                       np.fft.rfft(b.astype(np.float64), size), size)
+    return out[:n]
 
 
 def change_speed(wave: np.ndarray, rng: random.Random,

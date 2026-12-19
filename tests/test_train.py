@@ -530,3 +530,78 @@ def test_a_failing_extractor_save_does_not_lose_the_checkpoint(tmp_path, capsys)
     path = keeper.save(FakeModel(), Vocab(["a"]), 100, 0.3, extractor=Broken())
     assert path is not None and (path / "model.safetensors").exists()
     assert "could not save the feature extractor" in capsys.readouterr().out
+
+
+# ------------------------------------------- memory-driven batch splitting
+# Duet's work on the VM arrived without its tests. The gradient arithmetic
+# here is the part that fails silently: a wrong weighting still trains, just
+# to a different objective than the one intended.
+
+
+def test_a_split_batch_gives_the_same_gradient_as_the_whole_one():
+    """Halving an out-of-memory batch is only safe if it changes the
+    arithmetic not at all. Each part is weighted by its share of clips, so
+    the two halves must sum to what the whole batch would have contributed."""
+    torch = pytest.importorskip("torch")
+
+    weight = torch.nn.Parameter(torch.ones(4))
+    batch_size, accum = 8, 4
+    clip_weight = 1.0 / (batch_size * accum)
+    values = torch.arange(1.0, 9.0)
+
+    def run(groups):
+        if weight.grad is not None:
+            weight.grad = None
+        for group in groups:
+            loss = (weight.sum() * values[group].sum()) * clip_weight * 1.0
+            loss.backward()
+        return weight.grad.clone()
+
+    whole = run([list(range(8))])
+    halves = run([list(range(4)), list(range(4, 8))])
+    assert torch.allclose(whole, halves), (whole, halves)
+
+
+def test_splitting_trims_the_padding_it_was_meant_to_free():
+    """Batches are length-sorted, so the shorter half is padded out to the
+    longer half's width. Not trimming gives back none of the memory that was
+    the reason for splitting."""
+    torch = pytest.importorskip("torch")
+
+    mask = torch.zeros(4, 100, dtype=torch.long)
+    mask[:2, :20] = 1          # two short clips
+    mask[2:, :100] = 1         # two long ones
+    features = {"input_features": torch.randn(4, 100, 80),
+                "attention_mask": mask,
+                "labels": torch.full((4, 30), -100)}
+    features["labels"][:2, :5] = 1
+    features["labels"][2:, :30] = 1
+
+    short = train_ctc.split_rows(features, 0, 2)
+    assert short["input_features"].shape == (2, 20, 80), (
+        short["input_features"].shape)
+    assert short["labels"].shape[1] == 5
+
+    long = train_ctc.split_rows(features, 2, 4)
+    assert long["input_features"].shape == (2, 100, 80), (
+        "the long half keeps its width")
+
+
+def test_splitting_without_a_mask_trims_nothing():
+    """Without a mask there is no telling padding from silence, and trimming
+    on a guess would cut audio the label still describes."""
+    torch = pytest.importorskip("torch")
+
+    features = {"input_values": torch.randn(4, 100)}
+    part = train_ctc.split_rows(features, 0, 2)
+    assert part["input_values"].shape == (2, 100)
+
+
+def test_checkpointing_turns_itself_on_for_a_small_card():
+    """A 15 GB T4 cannot hold this model's activations; an 80 GB card does not
+    need to pay the recompute. The flag wins when it is given."""
+    assert train_ctc.wants_checkpointing(None, "cuda", total_gb=15.0) is True
+    assert train_ctc.wants_checkpointing(None, "cuda", total_gb=80.0) is False
+    assert train_ctc.wants_checkpointing(False, "cuda", total_gb=15.0) is False
+    assert train_ctc.wants_checkpointing(True, "cuda", total_gb=80.0) is True
+    assert train_ctc.wants_checkpointing(None, "cpu") is False

@@ -39,6 +39,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
+import os
+
+# Before numpy, which reads it once when it loads OpenBLAS. Every data-loader
+# worker is a copy of this process, and numpy's BLAS otherwise starts a thread
+# per core in each: six workers on eight cores ran 50 threads, spent their
+# time waiting on each other, and left the GPU idle. The main process does no
+# numpy work worth threading; torch's own threads are unaffected.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -290,16 +299,24 @@ class LengthBucketSampler:
 
     Clips are sorted within a large shuffled pool rather than globally, so the
     batches differ between epochs instead of being the same groups every time.
+
+    ``max_batch_seconds`` caps a batch by its *padded* audio -- clips times
+    the longest of them, since padding costs memory like speech does -- as
+    well as by count. A fixed count sizes every batch for the worst one: four
+    2-second clips and four 30-second clips are both "four", and only one of
+    them is the batch that takes the card down. With a cap, short clips still
+    come ``batch_size`` at a time and long ones come fewer.
     """
 
     def __init__(self, lengths: Sequence[float], batch_size: int,
                  pool_batches: int = 50, shuffle: bool = True,
-                 seed: int = 0) -> None:
+                 seed: int = 0, max_batch_seconds: float = 0.0) -> None:
         self.lengths = list(lengths)
         self.batch_size = batch_size
         self.pool = batch_size * pool_batches
         self.shuffle = shuffle
         self.seed = seed
+        self.max_batch_seconds = max_batch_seconds
         self.epoch = 0
         #: Batches to drop from the front of the next epoch, for resuming
         #: mid-epoch. Applied here rather than by skipping inside the loop,
@@ -309,9 +326,21 @@ class LengthBucketSampler:
         self.skip = 0
 
     def __len__(self) -> int:
+        if self.max_batch_seconds:
+            # The count depends on how the pools fall, so ask the plan.
+            return max(1, len(self._plan()))
         return max(1, len(self.lengths) // self.batch_size)
 
     def __iter__(self):
+        batches = self._plan()
+        if self.skip:
+            batches = batches[self.skip:]
+            self.skip = 0          # one epoch only
+        return iter(batches)
+
+    def _plan(self) -> List[List[int]]:
+        """This epoch's batches, in order. Pure in (seed, epoch), which is
+        what lets a resumed run drop a prefix and land where it stopped."""
         order = list(range(len(self.lengths)))
         rng = random.Random(self.seed * 10_000 + self.epoch)
         if self.shuffle:
@@ -321,16 +350,50 @@ class LengthBucketSampler:
         for start in range(0, len(order), self.pool):
             pool = sorted(order[start:start + self.pool],
                           key=lambda i: self.lengths[i])
-            for b in range(0, len(pool), self.batch_size):
-                batch = pool[b:b + self.batch_size]
-                if len(batch) == self.batch_size or not self.shuffle:
-                    batches.append(batch)
+            batches.extend(self._cut(pool))
         if self.shuffle:
             rng.shuffle(batches)
-        if self.skip:
-            batches = batches[self.skip:]
-            self.skip = 0          # one epoch only
-        return iter(batches)
+        return batches
+
+    def _cut(self, pool: List[int]) -> List[List[int]]:
+        if not self.max_batch_seconds:
+            return [pool[b:b + self.batch_size]
+                    for b in range(0, len(pool), self.batch_size)
+                    if len(pool[b:b + self.batch_size]) == self.batch_size
+                    or not self.shuffle]
+        # Ascending, so the clip being added is always the longest so far
+        # and sets the padded width. A clip longer than the cap on its own
+        # still gets a batch of one: dropping it would be a silent filter on
+        # exactly the long recitations, and --max-seconds is the flag for
+        # that.
+        out, current = [], []
+        for i in pool:
+            if current and (len(current) >= self.batch_size or
+                            (len(current) + 1) * self.lengths[i]
+                            > self.max_batch_seconds):
+                out.append(current)
+                current = []
+            current.append(i)
+        if current:
+            out.append(current)
+        return out
+
+
+def worker_init(_worker_id: int) -> None:
+    """One thread per data-loader worker, for every library that would start
+    more. The workers are the parallelism; threads inside each only contend
+    for the same cores. The environment variable set at import covers
+    OpenBLAS; this covers an MKL numpy, and torch, should either be in use.
+    """
+    import torch
+
+    torch.set_num_threads(1)
+    try:
+        from threadpoolctl import threadpool_limits
+
+        threadpool_limits(1)
+    except ImportError:
+        pass
 
 
 def collate(batch, processor):
@@ -435,7 +498,8 @@ class Checkpoints:
 
     def save(self, model, vocab: Vocab, step: int, score: float,
              optimizer=None, schedule=None, scaler=None,
-             epoch: int = 0, batch: int = 0, extractor=None,
+             epoch: int = 0, batch: int = 0,
+             extra: Optional[dict] = None, extractor=None,
              base_model: str = "") -> Optional[Path]:
         """Write a checkpoint if it earns a place; prune the rest."""
         import torch
@@ -457,7 +521,8 @@ class Checkpoints:
         # the model, but a checkpoint without it cannot be run: the encoder
         # was trained on features computed one particular way, and the
         # checkpoint's own config points at itself rather than at the base
-        # model, so there is nothing to recover it from afterwards.
+        # model, so there is nothing left to recover it from afterwards.
+        # Anyone downloading the pushed model hits the same wall.
         if extractor is not None:
             try:
                 extractor.save_pretrained(path)
@@ -474,6 +539,7 @@ class Checkpoints:
                 "step": step, "epoch": epoch, "batch": batch, "per": score,
                 "early_head": getattr(model, "early_head", None) and
                               model.early_head.state_dict(),
+                **(extra or {}),
             }, path / "trainer_state.pt")
 
         # Keyed by directory, because the end-of-epoch evaluation can land on
@@ -631,9 +697,25 @@ def build_model(vocab: Vocab, model_id: str, early_head_layer: int,
         config.add_adapter = True
     model = AutoModelForCTC.from_pretrained(
         model_id, config=config, ignore_mismatched_sizes=True)
+    model.config.mask_time_prob = 0.0  # SpecAugment off, like Muaalem
 
     if gradient_checkpointing:
-        model.gradient_checkpointing_enable()
+        # Non-reentrant, not the default of transformers 4. There the layer's
+        # hooks run inside a reentrant checkpoint, which runs the forward
+        # with autograd off, so the early head's hook captured a tensor with
+        # no history: its loss trained the head's own weights and nothing
+        # beneath it. transformers 5 keeps hooks outside the checkpoint;
+        # non-reentrant is right under both.
+        if hasattr(model, "activation_checkpointing_enable"):
+            # transformers 5 renamed it and deprecated the old name.
+            model.activation_checkpointing_enable(
+                activation_checkpointing_kwargs={"use_reentrant": False})
+        else:
+            try:
+                model.gradient_checkpointing_enable(
+                    gradient_checkpointing_kwargs={"use_reentrant": False})
+            except TypeError:      # transformers < 4.35
+                model.gradient_checkpointing_enable()
     if freeze_feature_encoder:
         # The convolutional front end learns low-level acoustics that transfer
         # unchanged; fine-tuning it is the standard thing to skip, and it
@@ -688,6 +770,150 @@ def _attach_early_head(model, vocab: Vocab, layer: int) -> None:
     model._captured = captured
 
 
+#: Cards below this get gradient checkpointing unless told otherwise. The
+#: 580M encoder without it keeps every layer's attention for the backward
+#: pass, which at 30-second clips is more than an L4's 23 GB holds at any
+#: batch size worth training with; an 80 GB card holds it and runs faster
+#: without the recomputation.
+CHECKPOINT_BELOW_GB = 40.0
+
+
+def wants_checkpointing(choice: Optional[bool], device: str,
+                        total_gb: Optional[float] = None) -> bool:
+    """The flag if one was given, otherwise on for a card under 40 GB."""
+    if choice is not None:
+        return choice
+    if device != "cuda":
+        return False
+    if total_gb is None:
+        import torch
+
+        total_gb = torch.cuda.get_device_properties(0).total_memory / 2**30
+    return total_gb < CHECKPOINT_BELOW_GB
+
+
+def split_rows(features: Dict, lo: int, hi: int) -> Dict:
+    """Rows ``lo:hi`` of a padded batch, trimmed to their own longest.
+
+    Batches are length-sorted, so the shorter half of a split is padded out
+    to the longer half's width; trimming gives that memory back, which is the
+    whole reason for the split. Only along a mask, since without one there is
+    no telling padding from silence.
+    """
+    part = {k: v[lo:hi] for k, v in features.items()}
+    mask = part.get("attention_mask")
+    if mask is not None and mask.dim() == 2:
+        width = int(mask.sum(-1).max())
+        if 0 < width < mask.shape[1]:
+            for key in ("attention_mask", "input_features", "input_values"):
+                if key in part:
+                    part[key] = part[key][:, :width]
+    labels = part.get("labels")
+    if labels is not None and labels.dim() == 2:
+        width = max(1, int((labels >= 0).sum(-1).max()))
+        part["labels"] = labels[:, :width]
+    return part
+
+
+@dataclass
+class BatchOutcome:
+    """What became of one batch from the loader."""
+
+    loss: Optional[float] = None   # mean over the clips that trained
+    clips: int = 0                 # clips that trained
+    skipped: int = 0               # clips that did not fit even alone
+    splits: int = 0                # times a batch or part was halved
+    resets: int = 0                # out of memory mid-backward: window lost
+    nan: bool = False
+
+
+def fit_batch(features: Dict, compute_loss, backward, zero_grad,
+              clip_weight: float, release=None) -> BatchOutcome:
+    """Forward and backward one batch, halving it until it fits.
+
+    Skipping a batch that runs out of memory loses its clips for the epoch,
+    and since batches are length-sorted the batches that do not fit are the
+    long recitations -- so skipping is a silent filter on exactly the data
+    that is hardest to get right. Halving keeps them: the two halves cost
+    two smaller passes and hold no more memory than either alone. Only a
+    clip that will not fit by itself is dropped.
+
+    The loss of each part is weighted by its share of clips,
+    ``clip_weight * n``, with ``clip_weight = 1 / (batch_size * accum)``.
+    For a full batch that is the familiar ``loss / accum``; for halves it sums
+    to the same gradient the whole batch would have given, so splitting
+    changes the arithmetic and not the training.
+
+    Out of memory in the *forward* pass costs nothing: no gradient has been
+    touched. In the *backward* pass some parameters already hold part of this
+    batch's gradient and there is no telling which, so the accumulated
+    gradient is cleared rather than double-counted. That loses the earlier
+    batches of the accumulation window, which is why it is counted
+    separately; a card set up with checkpointing should rarely see one.
+    """
+    import torch
+
+    outcome = BatchOutcome()
+    total = 0.0
+
+    def attempt(part: Dict) -> None:
+        nonlocal total
+        n = int(part["labels"].shape[0])
+        loss, in_backward, failed = None, False, False
+        try:
+            loss = compute_loss(part)
+            in_backward = True
+            backward(loss * (clip_weight * n))
+            value = float(loss.detach().float())
+        except torch.cuda.OutOfMemoryError:
+            failed = True
+        # Cleaned up outside the handler: inside it the traceback still holds
+        # every frame of the failed forward, activations included, and
+        # emptying the cache there frees nothing.
+        loss = None
+        if not failed:
+            if value != value:
+                outcome.nan = True
+            else:
+                total += value * n
+                outcome.clips += n
+            return
+        if release is not None:
+            release()
+        if in_backward:
+            zero_grad()
+            outcome.resets += 1
+        if n == 1:
+            outcome.skipped += 1
+            return
+        outcome.splits += 1
+        half = n // 2
+        attempt(split_rows(part, 0, half))
+        attempt(split_rows(part, half, n))
+
+    attempt(features)
+    if outcome.clips:
+        outcome.loss = total / outcome.clips
+    return outcome
+
+
+def has_gradient(model) -> bool:
+    return any(p.grad is not None for p in model.parameters())
+
+
+def _forget_capture(model) -> None:
+    """Drop the early head's captured activation.
+
+    Left in place it outlives its batch, and from a forward that failed it
+    still holds the graph of every layer beneath it -- which the next batch
+    then has to fit around, so one out-of-memory batch made the next more
+    likely to fail too.
+    """
+    captured = getattr(model, "_captured", None)
+    if captured is not None:
+        captured.clear()
+
+
 def evaluate(model, loader, vocab, device, limit: int = 0) -> Dict[str, float]:
     import torch
 
@@ -707,6 +933,7 @@ def evaluate(model, loader, vocab, device, limit: int = 0) -> Dict[str, float]:
             seen += len(references)
             if limit and seen >= limit:
                 break
+    _forget_capture(model)
     model.train()
     return {"per": float(np.mean(scores)) if scores else 1.0, "clips": seen}
 
@@ -725,15 +952,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--warmup", type=int, default=500)
     parser.add_argument("--workers", type=int, default=4)
-    parser.add_argument("--max-seconds", type=float, default=30.0)
+    parser.add_argument("--max-seconds", type=float, default=30.0,
+                        help="leave out clips longer than this")
+    parser.add_argument("--max-batch-seconds", type=float, default=0.0,
+                        help="cap a batch's padded audio (clips x longest) "
+                             "as well as its count, so long clips come fewer "
+                             "at a time; 0 for a fixed count")
     parser.add_argument("--scramble", type=float, default=0.20,
                         help="share of clips whose order is scrambled")
     parser.add_argument("--early-head-layer", type=int, default=8,
                         help="0 disables the early CTC head")
     parser.add_argument("--early-head-weight", type=float, default=0.3)
     parser.add_argument("--no-augment", action="store_true")
-    parser.add_argument("--grad-checkpointing", action="store_true",
-                        help="trade compute for memory on a small card")
+    parser.add_argument("--grad-checkpointing",
+                        action=argparse.BooleanOptionalAction, default=None,
+                        help="trade compute for memory; on by default for a "
+                             "card under 40 GB")
     parser.add_argument("--precision", default="auto",
                         choices=("auto", "fp32", "fp16", "bf16"),
                         help="auto picks bf16 where native, else fp16; fp32 "
@@ -760,13 +994,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         help="publish the best checkpoint to this HF model repo")
     parser.add_argument("--private", action="store_true")
     parser.add_argument("--max-oom", type=int, default=50,
-                        help="skip this many out-of-memory batches before "
-                             "giving up (default: 50)")
+                        help="give up after this many clips too long to fit "
+                             "even one at a time (default: 50)")
     parser.add_argument("--resume", nargs="?", const="auto", default=None,
                         help="resume from a checkpoint; bare --resume finds "
                              "the latest in --out")
     args = parser.parse_args(argv)
 
+    import os
+
+    # Before torch starts the allocator, which reads it once. Length-sorted
+    # batches change shape constantly, and without expandable segments the
+    # cache fragments until a batch that fits in total does not fit in any
+    # one free block.
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     import torch
     from torch.utils.data import DataLoader
     from transformers import AutoFeatureExtractor, get_linear_schedule_with_warmup
@@ -796,9 +1037,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     def loader(dataset, clips, shuffle):
         sampler = LengthBucketSampler([c.seconds for c in clips],
-                                      args.batch_size, shuffle=shuffle)
+                                      args.batch_size, shuffle=shuffle,
+                                      max_batch_seconds=args.max_batch_seconds)
         return DataLoader(
             dataset, batch_sampler=sampler, num_workers=args.workers,
+            worker_init_fn=worker_init if args.workers else None,
             collate_fn=functools.partial(collate, processor=processor),
             pin_memory=torch.cuda.is_available()), sampler
 
@@ -806,11 +1049,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     val_loader, _ = loader(val_set, val_clips, False)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    checkpointing = wants_checkpointing(args.grad_checkpointing, device)
     model = build_model(vocab, args.model, args.early_head_layer,
-                        args.grad_checkpointing,
+                        checkpointing,
                         args.freeze_feature_encoder,
                         args.add_adapter).to(device)
     print(f"device: {device}")
+    if device == "cuda":
+        total_gb = torch.cuda.get_device_properties(0).total_memory / 2**30
+        how = ("asked for" if args.grad_checkpointing is not None
+               else f"auto, {total_gb:.0f} GB card")
+        print(f"gradient checkpointing: {'on' if checkpointing else 'off'} "
+              f"({how})", flush=True)
 
     steps = max(1, len(train_loader) // args.accum) * args.epochs
     optimizer = build_optimizer(model, args.lr, args.adam8bit)
@@ -827,6 +1077,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"precision: {str(amp_dtype).split('.')[-1] if amp_dtype else 'fp32'}"
           + ("  (grad scaler on)" if scaler.is_enabled() else ""))
 
+    #: What decides an epoch's batches. Resuming mid-epoch drops a prefix of
+    #: them, which lands in the right place only if they are the same batches.
+    batching = {"batch_size": args.batch_size,
+                "max_batch_seconds": args.max_batch_seconds}
     out_dir = Path(args.out)
     checkpoints = Checkpoints(out_dir, keep=args.keep, repo_id=args.push,
                               private=args.private)
@@ -839,7 +1093,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                        else Path(args.resume))
         if resume_from and (resume_from / "trainer_state.pt").exists():
             step, first_epoch, skip_batches = _resume(
-                model, optimizer, schedule, scaler, resume_from, device)
+                model, optimizer, schedule, scaler, resume_from, device,
+                batching=batching)
             # The sampler is seeded by (seed, epoch), so an epoch's batch
             # order is reproducible and a prefix can be dropped to land where
             # the run stopped. Without this a stop late in a long epoch
@@ -856,8 +1111,45 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
               f"best PER {checkpoints.best_score:.4f}", flush=True)
 
     started = time.time()
-    oom = nan_losses = 0
+    nan_losses = 0
+    #: Out-of-memory bookkeeping: batches halved to fit, clips that would not
+    #: fit even alone, and accumulation windows cleared by a failure mid-
+    #: backward. Only the last two lose data.
+    split_batches = skipped_clips = lost_windows = 0
     warned = []
+    clip_weight = 1.0 / (args.batch_size * args.accum)
+
+    def compute_loss(part):
+        with torch.amp.autocast("cuda", dtype=amp_dtype,
+                                enabled=amp_dtype is not None):
+            output = model(**part)
+            loss = output.loss
+            if args.early_head_layer and getattr(model, "_captured", None):
+                hidden = model._captured.pop("hidden", None)
+                if hidden is not None:
+                    early = model.early_head(hidden)
+                    loss = loss + args.early_head_weight * _ctc_loss(
+                        early, part["labels"], part.get("attention_mask"))
+        return loss
+
+    def backward(scaled):
+        scaler.scale(scaled).backward()
+        # Checkpointing replays the layer during backward, and the hook
+        # captures the replay; nothing reads it.
+        _forget_capture(model)
+
+    def release():
+        _forget_capture(model)
+        if device == "cuda":
+            torch.cuda.empty_cache()
+
+    # from_pretrained hands the model back in eval mode, and until the first
+    # validation called model.train() it stayed there. That turned off
+    # dropout and SpecAugment for the opening thousand steps, and with them
+    # gradient checkpointing, which the library applies only in training
+    # mode -- so --grad-checkpointing did nothing while the first batches
+    # were running out of memory for want of it.
+    model.train()
 
     for epoch in range(first_epoch, args.epochs):
         train_set.epoch = epoch
@@ -869,52 +1161,49 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             features, _references, _ids = batch
             features = {k: v.to(device) for k, v in features.items()}
 
-            try:
-                with torch.amp.autocast("cuda", dtype=amp_dtype,
-                                        enabled=amp_dtype is not None):
-                    output = model(**features)
-                    loss = output.loss
-                    if args.early_head_layer and getattr(model, "_captured", None):
-                        hidden = model._captured.get("hidden")
-                        if hidden is not None:
-                            early = model.early_head(hidden)
-                            loss = loss + args.early_head_weight * _ctc_loss(
-                                early, features["labels"],
-                                features.get("attention_mask"))
-                    loss = loss / args.accum
+            outcome = fit_batch(
+                features, compute_loss, backward,
+                lambda: optimizer.zero_grad(set_to_none=True),
+                clip_weight, release)
+            del features
 
-                scaler.scale(loss).backward()
-            except torch.cuda.OutOfMemoryError:
-                # Batches are length-sorted, so the longest clips arrive
-                # together and one batch can exceed the card while every
-                # other fits. Losing that batch costs a fraction of an epoch;
-                # losing the run costs hours, and on a session that ends on
-                # its own schedule those hours are not reliably available.
-                oom += 1
-                optimizer.zero_grad(set_to_none=True)
-                del features
-                torch.cuda.empty_cache()
-                if oom > args.max_oom:
+            if outcome.splits:
+                split_batches += 1
+                if split_batches % 50 == 1:
+                    print(f"  split {split_batches} batch(es) to fit memory",
+                          flush=True)
+            if outcome.resets:
+                lost_windows += outcome.resets
+                print(f"  out of memory during backward: cleared the "
+                      f"gradient of {lost_windows} accumulation window(s) "
+                      f"so far", flush=True)
+            if outcome.skipped:
+                skipped_clips += outcome.skipped
+                print(f"  {skipped_clips} clip(s) too long to fit even "
+                      f"alone; skipped", flush=True)
+                if skipped_clips > args.max_oom:
                     raise RuntimeError(
-                        f"{oom} out-of-memory batches; the card is too small "
-                        f"for --batch-size {args.batch_size} at "
-                        f"--max-seconds {args.max_seconds}. Lower either, or "
-                        f"add --grad-checkpointing.")
-                if oom % 10 == 1:
-                    print(f"  skipped {oom} batch(es) for memory", flush=True)
-                continue
+                        f"{skipped_clips} clips would not fit on this card "
+                        f"even one at a time (torch.cuda.OutOfMemoryError). "
+                        f"Lower --max-seconds from {args.max_seconds}, or add "
+                        f"--grad-checkpointing if it is off. --batch-size "
+                        f"and --max-batch-seconds cannot help a clip alone.")
 
-            value = float(loss) * args.accum
-            if value != value:
+            if outcome.nan:
                 # NaN. Under fp16 a clip too short for its label after
                 # downsampling produces one, and the grad scaler correctly
                 # skips that step -- but a single NaN in the running mean
                 # makes every reported loss NaN thereafter, so the one number
                 # anyone watches stops saying anything. Counted instead.
                 nan_losses += 1
-            else:
-                running.append(value)
+            if outcome.loss is not None:
+                running.append(outcome.loss)
 
+            if (i + 1) % args.accum == 0 and not has_gradient(model):
+                # The whole window failed. Stepping on no gradient would
+                # still move the schedule, and under fp16 the scaler refuses
+                # a step it recorded nothing for.
+                continue
             if (i + 1) % args.accum == 0:
                 scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
@@ -937,7 +1226,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         "train/nan_share": nan_losses / max(1, i + 1),
                         "train/lr": schedule.get_last_lr()[0],
                         "train/nan_batches": nan_losses,
-                        "train/oom_batches": oom,
+                        "train/oom_split_batches": split_batches,
+                        "train/oom_skipped_clips": skipped_clips,
+                        "train/oom_lost_windows": lost_windows,
                         "train/epoch": epoch,
                         "train/gpu_gb": (torch.cuda.max_memory_allocated() / 2**30
                                          if device == "cuda" else 0),
@@ -945,10 +1236,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
                 if args.eval_every and step % args.eval_every == 0:
                     scores = evaluate(model, val_loader, vocab, device, 400)
-                    saved = checkpoints.save(
-                        model, vocab, step, scores["per"], optimizer,
-                        schedule, scaler, epoch, batch=i + 1,
-                        extractor=processor, base_model=args.model)
+                    saved = checkpoints.save(model, vocab, step, scores["per"],
+                                             optimizer, schedule, scaler,
+                                             epoch, batch=i + 1,
+                                             extra={"batching": batching}, extractor=processor, base_model=args.model)
                     print(f"  >> val PER {scores['per']:.4f} on "
                           f"{scores['clips']} clips"
                           + (f"  saved {saved.name}" if saved else ""),
@@ -959,17 +1250,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         scores = evaluate(model, val_loader, vocab, device)
         # Epoch finished, so the next one starts from its own beginning.
-        saved = checkpoints.save(
-            model, vocab, step, scores["per"], optimizer, schedule, scaler,
-            epoch + 1, batch=0, extractor=processor, base_model=args.model)
+        saved = checkpoints.save(model, vocab, step, scores["per"],
+                                 optimizer, schedule, scaler, epoch + 1,
+                                 batch=0, extra={"batching": batching}, extractor=processor, base_model=args.model)
         print(f"epoch {epoch} done: val PER {scores['per']:.4f}"
               + (f"  saved {saved.name}" if saved else ""), flush=True)
         tracker.log({"val/per_full": scores["per"], "val/epoch": epoch},
                     step=step)
 
     print("")
-    if oom:
-        print(f"skipped {oom} batch(es) for memory")
+    if split_batches:
+        print(f"split {split_batches} batch(es) to fit memory; their clips "
+              f"all trained")
+    if skipped_clips:
+        print(f"skipped {skipped_clips} clip(s) too long to fit even alone")
+    if lost_windows:
+        print(f"cleared {lost_windows} accumulation window(s) after running "
+              f"out of memory mid-backward")
     if nan_losses:
         print(f"{nan_losses} batch(es) gave a non-finite loss and were skipped "
               f"by the grad scaler")
@@ -978,7 +1275,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"  {path.name}   val PER {score:.4f}")
 
     tracker.summary({"best_per": checkpoints.best_score,
-                     "nan_batches": nan_losses, "oom_batches": oom})
+                     "nan_batches": nan_losses,
+                     "oom_split_batches": split_batches,
+                     "oom_skipped_clips": skipped_clips,
+                     "oom_lost_windows": lost_windows})
 
     if args.push:
         url = checkpoints.push(vocab, notes=f"Trained from `{args.model}`.")
@@ -1055,7 +1355,8 @@ def _warn_if_unstable(step: int, nan_losses: int, amp_dtype, warned: list,
     print("", flush=True)
 
 
-def _resume(model, optimizer, schedule, scaler, path: Path, device):
+def _resume(model, optimizer, schedule, scaler, path: Path, device,
+            batching: Optional[dict] = None):
     """Restore weights and the optimiser's state, not just the weights.
 
     Dropping the optimiser moments and the schedule position restarts the
@@ -1079,8 +1380,17 @@ def _resume(model, optimizer, schedule, scaler, path: Path, device):
         scaler.load_state_dict(state["scaler"])
     if state.get("early_head") and hasattr(model, "early_head"):
         model.early_head.load_state_dict(state["early_head"])
-    return (state.get("step", 0), state.get("epoch", 0),
-            state.get("batch", 0))
+    batch = state.get("batch", 0)
+    saved = state.get("batching")
+    if batch and batching and saved and saved != batching:
+        # The skip counts batches, and other settings cut the epoch into
+        # other batches: skipping the same number would land somewhere else.
+        print(f"  batching changed since the checkpoint ({saved} -> "
+              f"{batching}); restarting epoch {state.get('epoch', 0)} from "
+              f"its first batch rather than skipping to the wrong place",
+              flush=True)
+        batch = 0
+    return (state.get("step", 0), state.get("epoch", 0), batch)
 
 
 def _ctc_loss(logits, labels, attention_mask=None):
