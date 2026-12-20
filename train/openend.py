@@ -259,13 +259,50 @@ def cut_at(wave: np.ndarray, spans: Sequence[Tuple[str, float, float]],
     return out, (f"{label} {pause}" if tail > 0 else label)
 
 
-def word_ends(span_ref: str, riwayah: str = "warsh") -> List[int]:
-    """Token indices that are the last sound of a word, for a span query.
+def word_boundaries(span_ref: str, riwayah: str = "warsh"):
+    """``(every word-end token index, the ends an assimilation runs through)``.
 
     The phonemiser numbers every sound and tells you which word it belongs
     to, and its sound list is exactly our token list -- verified equal for a
     real segment, 74 tokens to 74 sounds. So a word boundary in the label is
     a lookup rather than a guess.
+
+    It also records its mergers, and those are boundaries that must not be
+    cut. I had said a geminate cannot be split because it is a single token,
+    and concluded the idgham case was handled; that was the wrong boundary.
+    Take 2:4 at Hussary:
+
+        w2  hudan      h u d a
+        w3  min        m̃ i
+        w4  rabbihim   rˤrˤ a bb i h i m
+
+    ``min`` is ``m̃ i`` -- no n at all. The n is gone into the next word's
+    doubled ra, which is idgham kamil without ghunna, and the m̃ carries the
+    previous word's tanween in. That word is made entirely of its neighbours:
+    cut after it and the clip ends on a short vowel whose consonant is in the
+    word just removed, and the gemination audibly begins before the token
+    boundary. Listening caught it as "a bit of r" at the end of the clip.
+
+    So a boundary with a merger across it is excluded. The phonemiser names
+    both of 2:4's, between words 2 and 3 and between 3 and 4.
+    """
+    from quranic_phonemizer import Phonemizer
+
+    result = Phonemizer(riwayah=riwayah).analyse(span_ref)
+    last: dict = {}
+    order: List = []
+    for i, sound in enumerate(result.sounds):
+        if sound.word_id not in last:
+            order.append(sound.word_id)
+        last[sound.word_id] = i
+    ends = [last[word_id] for word_id in order]
+    fused = {last[m.before_word_id] for m in result.mergers
+             if m.before_word_id in last}
+    return ends, fused
+
+
+def word_ends(span_ref: str, riwayah: str = "warsh") -> List[int]:
+    """Word ends it is safe to cut after: every one, less the fused ones.
 
     A word end is the cut to prefer. A mid-word cut is arguably the more
     honest simulation, since a streaming window knows nothing about words,
@@ -273,13 +310,8 @@ def word_ends(span_ref: str, riwayah: str = "warsh") -> List[int]:
     it is the harder case to be sure we labelled correctly. Words first,
     then sounds for the edge cases.
     """
-    from quranic_phonemizer import Phonemizer
-
-    result = Phonemizer(riwayah=riwayah).analyse(span_ref)
-    last: dict = {}
-    for i, sound in enumerate(result.sounds):
-        last[sound.word_id] = i
-    return sorted(last.values())
+    ends, fused = word_boundaries(span_ref, riwayah)
+    return [i for i in ends if i not in fused]
 
 
 def candidates(spans: Sequence[Tuple[str, float, float]],

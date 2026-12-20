@@ -57,3 +57,19 @@ def test_a_word_end_outranks_a_mid_word_cut():
              enumerate(["a", "b", "a", "t", "a", "b", "a", "t"])]
     picks = O.candidates(spans, ends=[3], min_seconds=0.5, min_tail=0.2)
     assert picks[0] == 3
+
+
+def test_a_boundary_an_assimilation_runs_through_is_never_cut():
+    """2:4 at Hussary: `min` is `m̃ i` with no n -- the n is gone into the next
+    word's doubled ra. Cutting after it leaves a vowel whose consonant is in
+    the word just removed, and the gemination audibly begins before the token
+    boundary. Heard as "a bit of r" at the end of the clip.
+
+    I had argued a geminate cannot split because it is one token. True, and
+    beside the point: the assimilation splits, not the geminate.
+    """
+    ends, fused = O.word_boundaries("2:4:1-2:4:8")
+    assert ends == [7, 11, 15, 17, 24, 34, 38, 47]
+    # Both boundaries of `min`: its tanween coming in, its n going out.
+    assert sorted(fused) == [15, 17]
+    assert 17 not in O.word_ends("2:4:1-2:4:8")

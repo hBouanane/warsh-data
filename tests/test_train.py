@@ -605,3 +605,40 @@ def test_checkpointing_turns_itself_on_for_a_small_card():
     assert train_ctc.wants_checkpointing(False, "cuda", total_gb=15.0) is False
     assert train_ctc.wants_checkpointing(True, "cuda", total_gb=80.0) is True
     assert train_ctc.wants_checkpointing(None, "cpu") is False
+
+
+def test_a_spliced_pause_leaves_no_step_to_click_on():
+    """Speech concatenated to silence is a step, twice per gap, and a click at
+    the one place the label says "stop" is the cheapest cue in the data."""
+    import numpy as np
+
+    tone = (np.sin(2 * np.pi * 220 * np.arange(16000) / 16000)
+            * 0.5).astype(np.float32)
+
+    class Clip:
+        reciter_slug = "whoever"
+
+    out = train_ctc._stitch([tone, tone], Clip(), np.random.default_rng(3))
+    # A 220 Hz tone at 0.5 moves 0.043 a sample at its steepest, so anything
+    # near that is the signal's own slope and anything far above it is an edit.
+    assert float(np.abs(np.diff(out)).max()) < 0.05
+
+
+def test_the_pause_length_comes_from_that_reciters_own_pauses():
+    """A flat 0.35-1.60 s was longer than every pause Deban takes and shorter
+    than most of Hussary's -- ninefold apart, measured."""
+    import numpy as np
+
+    tone = np.zeros(16000, dtype=np.float32)
+    gaps = {"quick": [0.2, 0.22, 0.25], "slow": [1.6, 1.8, 2.0]}
+
+    class Clip:
+        reciter_slug = "quick"
+
+    quick = [train_ctc._stitch([tone, tone], Clip(), np.random.default_rng(s), gaps).size
+             for s in range(20)]
+    Clip.reciter_slug = "slow"
+    slow = [train_ctc._stitch([tone, tone], Clip(), np.random.default_rng(s), gaps).size
+            for s in range(20)]
+    assert max(quick) < min(slow)
+    assert all((n - 32000) / train_ctc.SAMPLE_RATE <= 0.26 for n in quick)

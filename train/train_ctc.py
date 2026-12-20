@@ -54,13 +54,40 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tracking import Tracker  # noqa: E402
 
 SAMPLE_RATE = 16000
-MIN_PAUSE = 0.35
-MAX_PAUSE = 1.60
-"""How long a stitched-in pause may be, in seconds.
+GAP_SPLICE = 0.005
+"""Fade at each side of a spliced-in pause, in seconds.
 
-The floor is the shortest waqf heard in the corpus and the ceiling is near
-the median gap the segmenter removed. Drawn per clip: a fixed length is a cue
-to memorise rather than a sound to recognise.
+Concatenating speech to silence leaves a step in the waveform, and two of them
+per gap. A step is a click, and a click at the one place in the clip where the
+label says "stop" is the cheapest cue in the data -- the model would find the
+stops by listening for the edit rather than for the reciter. Five
+milliseconds, below the scale of any phoneme, and the clips carry 40 ms of
+padding at each end for it to land in.
+"""
+
+GAPS_FILE = "gaps.json"
+"""Real pause lengths, per reciter, measured from the corpus.
+
+A stitched pause used to be drawn from a flat 0.35-1.60 s, which I described
+as "the shortest waqf in the corpus" to "near the median gap". Both were
+wrong, and badly: measured across 127,314 adjacent pairs the median gap is
+0.74 s, the shortest is 0.12 s, and the spread between reciters is ninefold --
+
+    ahmad-deban                median 0.20 s
+    hicham-lharraz                    0.30 s
+    abdelmoujib-benkirane             0.58 s
+    al-qaria-yassen                   0.74 s
+    abdulbasit-abdulsamad             1.32 s
+    mahmoud-khalil-al-hussary         1.76 s
+
+So the old range was longer than every pause Deban takes and shorter than
+most of Hussary's: a model given those clips would learn a pause length no
+reciter in the corpus produces.
+
+The file holds 300 real gap lengths per reciter rather than a range, so a
+drawn pause has the shape of that reciter's breathing and not just its
+extent. It is only needed for the joins that cannot be cut from the source
+recording.
 """
 #: w2v-BERT 2.0 is the encoder a comparable system used as its teacher before
 #: distilling to something phone-sized.  Starting from it rather than from
@@ -220,8 +247,13 @@ class ClipStore:
         return _stitch(parts, clip, self.rng)
 
 
-def _stitch(parts: Sequence[np.ndarray], clip: Clip, rng) -> np.ndarray:
+def _stitch(parts: Sequence[np.ndarray], clip: Clip, rng,
+            gaps: Optional[Dict[str, Sequence[float]]] = None) -> np.ndarray:
     """Concatenate the parts with a silence between them.
+
+    The fallback, for a join whose real audio cannot be used -- see
+    ClipStore.waveform. Where the source recording is available the span is
+    cut from it whole, which needs no invented pause at all.
 
     The segmenter cuts the pause out: between two consecutive segments the
     median gap in the original recording is 1.54 seconds, and not one pair
@@ -243,16 +275,32 @@ def _stitch(parts: Sequence[np.ndarray], clip: Clip, rng) -> np.ndarray:
     Where the clip should sound like a real room, augmentation does that over
     the whole clip, gap included.
     """
-    gap = float(rng.uniform(MIN_PAUSE, MAX_PAUSE))
+    choices = (gaps or {}).get(getattr(clip, "reciter_slug", ""), ())
+    gap = (float(rng.choice(np.asarray(choices))) if len(choices)
+           else float(rng.uniform(0.2, 1.2)))
     width = int(gap * SAMPLE_RATE)
     from warshdata.augment import SILENCE_FLOOR
 
     level = SILENCE_FLOOR
-    out = [parts[0]]
+    taper = int(GAP_SPLICE * SAMPLE_RATE)
+    out = [_taper(parts[0], taper, "out")]
     for part in parts[1:]:
         hush = rng.standard_normal(width).astype(np.float32) * level
-        out += [hush, part]
+        out += [hush, _taper(part, taper, "in")]
     return np.concatenate(out)
+
+
+def _taper(wave: np.ndarray, width: int, which: str) -> np.ndarray:
+    """Ease one end of a part to nothing, so a splice is not a step."""
+    if width < 2 or wave.size < width * 2:
+        return wave
+    ramp = 0.5 * (1 - np.cos(np.linspace(0, np.pi, width)))
+    out = wave.copy()
+    if which == "in":
+        out[:width] = (out[:width] * ramp).astype(out.dtype)
+    else:
+        out[-width:] = (out[-width:] * ramp[::-1]).astype(out.dtype)
+    return out
 
 
 class CorpusDataset:

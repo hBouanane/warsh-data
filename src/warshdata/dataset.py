@@ -573,11 +573,18 @@ def mark_policy(rows: Iterable[Dict[str, Any]],
     Hand-made basmala corrections are left alone, whichever rule a reciter is
     under: they are the only labels in the corpus somebody listened to.
     """
-    out: Dict[str, Any] = {"basmala": set(), "drop": set(), "stops": {}}
-    if corrections:
-        out["basmala"] = set(corrections.get("basmala", ()))
-        out["drop"] = set(corrections.get("drop", ()))
-        out["stops"] = dict(corrections.get("stops", {}))
+    # Everything the caller already decided is carried through, then added to.
+    # Listing the keys by hand lost `basmala_stop` the moment it was
+    # introduced: 275 openings silently became "read straight on", including
+    # the twelve judged as stopped. A whole annotated field, dropped by a
+    # function that had no business knowing the field names.
+    out: Dict[str, Any] = {k: (set(v) if isinstance(v, set) else dict(v)
+                               if isinstance(v, dict) else v)
+                           for k, v in (corrections or {}).items()}
+    out.setdefault("basmala", set())
+    out.setdefault("basmala_stop", set())
+    out.setdefault("drop", set())
+    out.setdefault("stops", {})
 
     stop_from, drop_on = set(stop_from), set(drop_on)
     for row in rows:

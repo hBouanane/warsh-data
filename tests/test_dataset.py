@@ -350,3 +350,15 @@ def test_the_basmala_stop_follows_the_annotation_not_a_rule(tmp_path):
     # ar-rahim is majrur: its kasra is sounded when he reads on.
     assert joined.endswith("rˤ a ħ i: m i q a d")
     assert D.PAUSE not in joined
+
+
+def test_the_mark_rules_carry_every_correction_through(tmp_path):
+    """mark_policy listed the keys it copied, so `basmala_stop` vanished the
+    day it was added and 275 openings quietly lost their annotation."""
+    path = tmp_path / "verdicts.jsonl"
+    path.write_text(json.dumps({"segment_id": "r__001__0000", "verdict": "yes",
+                                "waqf": True}) + "\n", encoding="utf-8")
+    before = D.load_corrections(path)
+    after = D.mark_policy([], before)
+    for key in before:
+        assert after[key] == before[key], f"{key} was lost"
