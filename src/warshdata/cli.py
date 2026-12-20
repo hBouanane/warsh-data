@@ -963,7 +963,11 @@ def cmd_pull_dataset(args: argparse.Namespace) -> int:
         print(f"  {name}: {len(rows)} examples -> {target}")
         got += 1
 
-    for extra in ("vocab.json", "phoneme_index.json"):
+    # spans and gaps travel with the labels: without the first, a joined clip
+    # cannot be cut from its recording and falls back to being assembled, and
+    # the trainer would say nothing about why.
+    for extra in ("vocab.json", "phoneme_index.json", "spans.jsonl",
+                  "gaps.json"):
         try:
             local = hf_hub_download(args.repo, extra, repo_type="dataset")
         except Exception:

@@ -36,7 +36,7 @@ WANDB_KEY="$(meta wandb-key)"
 DATASET_REPO="$(meta dataset-repo)"
 MODEL_REPO="$(meta model-repo)"
 TRAIN_ARGS="$(meta train-args)"
-: "${DATASET_REPO:=Haitam03/warsh-phonemes}"
+: "${DATASET_REPO:=Haitam03/warsh-phonemes-v3}"
 : "${MODEL_REPO:=Haitam03/warsh-ctc-v1}"
 
 # A separate data disk is optional. It earns its keep on a preemptible
@@ -86,10 +86,55 @@ if [ ! -f "$WORK/dataset/train.jsonl" ]; then
   warsh-data pull-dataset "$DATASET_REPO" -o "$WORK/dataset"
 fi
 
+# The source recordings, and then the same audio as flac.
+#
+# A joined clip is cut out of its recording as one span, so the pause inside
+# it is the one the reciter took rather than a silence invented at load time.
+# That needs the recordings, which the corpus already publishes -- 22 GB of
+# mp3, nothing to upload.
+#
+# They are converted because mp3 cannot be seeked into cheaply: twelve seconds
+# out of one costs 190 ms and worsens with the position in the file, where
+# flac costs 5 ms wherever it lands. Reading a join measures 10 ms against the
+# 60-250 ms a GPU spends on a clip. Roughly 36 GB and fifteen minutes, once
+# per machine, on a disk that outlives the run.
+if [ ! -d "$WORK/raw/raw" ]; then
+  python - <<'PULL'
+from huggingface_hub import snapshot_download
+import os
+snapshot_download("Haitam03/warsh-v3", repo_type="dataset",
+                  allow_patterns="raw/*", max_workers=8,
+                  local_dir=os.environ["WORK"] + "/raw")
+PULL
+fi
+
+if [ ! -d "$WORK/flac" ] || [ -z "$(ls -A "$WORK/flac" 2>/dev/null)" ]; then
+  find "$WORK/raw/raw" -name '*.mp3' | while read -r src; do
+    slug=$(basename "$(dirname "$src")")
+    name=$(basename "$src" .mp3)
+    out="$WORK/flac/$slug/$name.flac"
+    [ -f "$out" ] && continue
+    mkdir -p "$(dirname "$out")"
+    # Written aside and renamed: an interrupted run otherwise leaves a half
+    # file that the check above accepts, and the first sign of that is a
+    # crash in the loader. -sample_fmt s16 is not optional either -- an mp3
+    # decodes to float and the flac encoder follows it to 24 bits, eight of
+    # them decoder noise, which does not compress: the files came out larger
+    # than uncompressed audio.
+    ffmpeg -loglevel error -nostdin -y -i "$src" \
+      -ar 16000 -ac 1 -sample_fmt s16 -c:a flac -compression_level 8 \
+      "$out.part" && mv "$out.part" "$out"
+  done
+  echo "converted $(find "$WORK/flac" -name '*.flac' | wc -l) recordings"
+fi
+
 # --resume is unconditional. On the first boot there is nothing to resume from
 # and it starts fresh; on every boot after a preemption it continues.
 python train/train_ctc.py \
   --data "$WORK/dataset" \
+  --sources "$WORK/flac" \
+  --spans "$WORK/dataset/spans.jsonl" \
+  --gaps "$WORK/dataset/gaps.json" \
   --out "$WORK/model" \
   --push "$MODEL_REPO" \
   --resume \
