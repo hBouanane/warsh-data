@@ -46,6 +46,37 @@ from warshdata.augment import SILENCE_FLOOR  # noqa: E402
 
 PAUSE = "|"
 
+VOWELS = {"a", "i", "u", "a:", "i:", "u:", "aˤ:", "ɛ:"}
+
+
+def _keeps_its_letters(phonemizer, ref: str, in_context: Sequence[str]) -> bool:
+    """Whether the word still has all its consonants in this context.
+
+    The question a merged boundary raises is what the word gave up. Reading it
+    alone answers that without going near the orthography -- a span query of
+    one word applies the pausal form at its end, which is the reading a person
+    stopping there would use:
+
+        hudan      in context  h u d a      alone  h u d ɛ:
+        min        in context  m̃ i          alone  m i n
+
+    `hudan` keeps both its consonants and differs only in the final vowel,
+    which is the tanween it would drop at a stop in any case. `min` has lost
+    its n into the next word, and `min` at a stop is `min`, never `mi` -- so
+    its label would describe a word nobody says.
+
+    Written against the orthography first, and that failed: this text writes
+    an assimilating tanween as a single inverted damma (U+0657) rather than
+    any tanween mark, so looking for one found nothing.
+    """
+    try:
+        alone = phonemizer.analyse(ref).phonemes()
+    except Exception:
+        return False
+    want = [t for t in alone if t not in VOWELS]
+    got = [t for t in in_context if t not in VOWELS]
+    return len(got) >= len(want)
+
 MARGIN = -0.10
 """Where to cut, relative to the next sound's aligned start, in seconds.
 
@@ -267,10 +298,10 @@ def word_boundaries(span_ref: str, riwayah: str = "warsh"):
     real segment, 74 tokens to 74 sounds. So a word boundary in the label is
     a lookup rather than a guess.
 
-    It also records its mergers, and those are boundaries that must not be
-    cut. I had said a geminate cannot be split because it is a single token,
-    and concluded the idgham case was handled; that was the wrong boundary.
-    Take 2:4 at Hussary:
+    It also records its mergers, and some of those are boundaries that must
+    not be cut. I had said a geminate cannot be split because it is a single
+    token, and concluded the idgham case was handled; that was the wrong
+    boundary. Take 2:4 at Hussary:
 
         w2  hudan      h u d a
         w3  min        m̃ i
@@ -283,12 +314,25 @@ def word_boundaries(span_ref: str, riwayah: str = "warsh"):
     word just removed, and the gemination audibly begins before the token
     boundary. Listening caught it as "a bit of r" at the end of the clip.
 
-    So a boundary with a merger across it is excluded. The phonemiser names
-    both of 2:4's, between words 2 and 3 and between 3 and 4.
+    But not every merger spoils a cut, and refusing them all was too blunt --
+    2:4 has two, and listening said only one was wrong:
+
+        hudan -> min        idgham bi-ghunnah      sounds right
+        min -> rabbihim     idgham bila-ghunnah    the audible ra
+
+    What separates them is not the rule but what the retained word loses. The
+    first gives up its **tanween**, and a tanween drops at a stop anyway, so
+    the clip ends in correct Arabic. The second gives up a **letter** of the
+    word itself: `min` at a stop is `min`, never `mi`, so the label describes
+    a word nobody says.
+
+    So a merged boundary is refused only when the word before it has given up
+    a consonant -- see _keeps_its_letters.
     """
     from quranic_phonemizer import Phonemizer
 
-    result = Phonemizer(riwayah=riwayah).analyse(span_ref)
+    phonemizer = Phonemizer(riwayah=riwayah)
+    result = phonemizer.analyse(span_ref)
     last: dict = {}
     order: List = []
     for i, sound in enumerate(result.sounds):
@@ -296,8 +340,21 @@ def word_boundaries(span_ref: str, riwayah: str = "warsh"):
             order.append(sound.word_id)
         last[sound.word_id] = i
     ends = [last[word_id] for word_id in order]
-    fused = {last[m.before_word_id] for m in result.mergers
-             if m.before_word_id in last}
+    sounds = result.phonemes()
+    starts = {}
+    for i, sound in enumerate(result.sounds):
+        starts.setdefault(sound.word_id, i)
+
+    fused = set()
+    for merger in result.mergers:
+        word_id = merger.before_word_id
+        if word_id not in last:
+            continue
+        where = list(last).index(word_id)
+        ref = result.words[where].ref if where < len(result.words) else None
+        here = sounds[starts[word_id]: last[word_id] + 1]
+        if not ref or not _keeps_its_letters(phonemizer, ref, here):
+            fused.add(last[word_id])
     return ends, fused
 
 

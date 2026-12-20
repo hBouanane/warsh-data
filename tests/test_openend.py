@@ -59,17 +59,18 @@ def test_a_word_end_outranks_a_mid_word_cut():
     assert picks[0] == 3
 
 
-def test_a_boundary_an_assimilation_runs_through_is_never_cut():
-    """2:4 at Hussary: `min` is `m̃ i` with no n -- the n is gone into the next
-    word's doubled ra. Cutting after it leaves a vowel whose consonant is in
-    the word just removed, and the gemination audibly begins before the token
-    boundary. Heard as "a bit of r" at the end of the clip.
+def test_a_cut_is_refused_only_where_the_word_lost_a_letter():
+    """2:4 at Hussary has two assimilations and only one spoils a cut.
 
-    I had argued a geminate cannot split because it is one token. True, and
-    beside the point: the assimilation splits, not the geminate.
+        hudan -> min       idgham bi-ghunnah     sounds right
+        min -> rabbihim    idgham bila-ghunnah   an audible ra at the end
+
+    `hudan` gives up its tanween, which drops at a stop in any case. `min`
+    gives up its n -- and `min` at a stop is `min`, never `mi`. Refusing both
+    was too blunt; the ghunna cut was judged good by ear.
     """
     ends, fused = O.word_boundaries("2:4:1-2:4:8")
     assert ends == [7, 11, 15, 17, 24, 34, 38, 47]
-    # Both boundaries of `min`: its tanween coming in, its n going out.
-    assert sorted(fused) == [15, 17]
-    assert 17 not in O.word_ends("2:4:1-2:4:8")
+    assert sorted(fused) == [17]
+    safe = O.word_ends("2:4:1-2:4:8")
+    assert 15 in safe and 17 not in safe
