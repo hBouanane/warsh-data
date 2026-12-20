@@ -390,10 +390,17 @@ PAGE = r"""<!doctype html>
  .ph { font-family: ui-monospace, monospace; font-size: .86rem;
        word-break: break-word; flex: 1; }
  .w { padding: 0 .15rem; border-radius: .25rem; }
- .w.wrong { background: #fecdd3; box-shadow: 0 0 0 2px #fecdd3; cursor: pointer; }
- .w.minor { background: #fef3c7; box-shadow: 0 0 0 2px #fef3c7; cursor: pointer; }
+ /* Every tinted surface sets its own text colour. The page follows the
+    system theme, so a hardcoded pale background with inherited text is
+    white on cream as soon as the theme is dark -- which is how the
+    comparison table became unreadable. */
+ .w.wrong { background: #fecdd3; color: #881337;
+            box-shadow: 0 0 0 2px #fecdd3; cursor: pointer; }
+ .w.minor { background: #fef3c7; color: #78350f;
+            box-shadow: 0 0 0 2px #fef3c7; cursor: pointer; }
  .w.waiting { color: #a8a29e; }
- tr.differs { background: #fffbeb; }
+ tr.differs { background: rgba(217,119,6,.14); }
+ tr.differs .ph, tr.differs .hint { color: inherit; opacity: .9; }
  th { text-align: left; font-size: .78rem; color: #78716c; padding: .3rem .4rem; }
  .pl { font-style: normal; font-size: .6rem; opacity: .55; margin: 0 .15rem; }
  .rev { font-style: normal; font-size: .7rem; color: #0369a1; margin: 0 .15rem; }
@@ -401,6 +408,7 @@ PAGE = r"""<!doctype html>
             border-radius: .4rem; margin: 0 0 .6rem; }
  .summary.clean { background: #dcfce7; color: #14532d; }
  .summary.flagged { background: #ffe4e6; color: #881337; }
+ .ph { font-family: ui-monospace, monospace; font-size: .82rem; }
  .ar2 { font-size: 1.2rem; padding: .25rem .5rem; }
  .tag { font-size: .75rem; padding: .1rem .4rem; border-radius: .25rem;
         text-align: center; }

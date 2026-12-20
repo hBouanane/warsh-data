@@ -273,61 +273,87 @@ class Session:
             self._busy = False
 
     def finish(self) -> None:
-        """Settle whatever is left, with the tail of the audio in full."""
+        """Re-read the whole recording and correct every verdict it can.
+
+        Not one closing window: a recitation longer than the window leaves
+        its opening judged by the live passes, which is exactly the part the
+        live passes are worst at. Al-Fil runs past twenty seconds, so a
+        single closing window reached only its tail and the early words kept
+        verdicts made from two seconds of audio.
+
+        So the whole recording is swept in overlapping windows, each one
+        anchored a couple of words behind where the last left off, as the
+        live passes do -- but with no one waiting, so the windows are long
+        and every word is judged with as much context as the GPU will hold.
+        Attention is quadratic, which is why this is a sweep of long windows
+        rather than one pass over everything.
+        """
         from predict import transcribe_timed
         from verdict import judge_words
 
         if self.audio.size < SAMPLE_RATE // 4:
             return
-        # A longer window than the live passes use. Nobody is waiting now,
-        # and a short window costs accuracy: reading the tail on its own the
-        # model heard dˤ where dˤdˤ was said, losing the shadda, because a
-        # bidirectional model with less context to the left is simply a worse
-        # model. The live passes trade that for latency; the last one has no
-        # reason to.
         width = int(max(self.window, FINAL_WINDOW) * SAMPLE_RATE)
-        # From the beginning wherever the recording fits. Anchoring this pass
-        # to the cursor defeats its purpose: it cut the word the cursor sat
-        # on and turned a correct verdict into a wrong one, which is the same
-        # mistake as the live passes but with no latency to excuse it.
-        back = 0
+        audio = self.audio
+        at = 0              # first word not yet re-judged
         start = 0
-        if self.audio.size > width:
-            start = self.audio.size - width
-            back = min(CONTEXT, self.cursor)
-        tail = self.audio[start:]
-        offset = start / SAMPLE_RATE
-        heard, times = transcribe_timed(self.model, self.vocab,
-                                        self.extractor, tail, self.device)
-        # Every word the closing window covers, decided ones included: this
-        # is the pass that has the later audio the live passes were missing,
-        # and the only one entitled to overrule them.
-        base = 0 if start == 0 else max(0, self.cursor - back)
-        if start == 0:
-            back = 0
-        judged = judge_words(self.words[base:], heard, times)
-        for i, w in enumerate(judged):
-            index = base + i
-            if index < 0:
-                continue
-            w = dict(w)
-            if "start" in w:
-                w["start"] = round(w["start"] + offset, 3)
-                w["end"] = round(w["end"] + offset, 3)
-            was = self.decided.get(index)
-            if was and was.get("verdict") != w.get("verdict"):
-                w["revised_from"] = was.get("verdict")
-            self.decided[index] = w
+
+        while at < len(self.words) and start < audio.size:
+            window = audio[start:start + width]
+            if window.size < SAMPLE_RATE // 2:
+                break
+            offset = start / SAMPLE_RATE
+            back = min(CONTEXT, at)
+            heard, times = transcribe_timed(self.model, self.vocab,
+                                            self.extractor, window,
+                                            self.device)
+            judged = judge_words(self.words[at - back:], heard, times)
+
+            last_end = None
+            settled_any = False
+            for i, w in enumerate(judged):
+                if not w.get("heard") or "end" not in w:
+                    break
+                index = at - back + i
+                if index < 0:
+                    continue
+                # The final window of the recording has nothing after it, so
+                # its last word is complete; earlier ones hold the tail back.
+                tail = start + width >= audio.size
+                nxt = judged[i + 1] if i + 1 < len(judged) else None
+                if not tail and (nxt is None or not nxt.get("heard")):
+                    break
+                if i >= back:
+                    entry = dict(w)
+                    entry["start"] = round(w["start"] + offset, 3)
+                    entry["end"] = round(w["end"] + offset, 3)
+                    was = self.decided.get(index)
+                    if was and was.get("verdict") != entry.get("verdict"):
+                        entry["revised_from"] = was.get("verdict")
+                    self.decided[index] = entry
+                    at = index + 1
+                    settled_any = True
+                last_end = w["end"] + offset
+
+            if not settled_any:
+                break
+            if start + width >= audio.size:
+                break
+            # Next window begins where this one stopped being sure, less the
+            # context the following pass needs.
+            nxt_start = int(((last_end or 0) - 1.0) * SAMPLE_RATE)
+            start = max(start + width // 2, nxt_start)
+
         self.cursor = len(self.words)
 
     def compare(self) -> Dict[str, object]:
         """The same audio judged twice: live, and in one pass at the end.
 
         This is the measurement that says whether live mode can be trusted.
-        The recitation is identical, the model is identical, and the only
-        difference is how much of it was in view at the moment each word was
-        judged -- so any disagreement is the cost of not waiting, stated in
-        words rather than in theory.
+        The recitation is identical and the model is identical; the only
+        difference is how much was in view when each word was judged, so any
+        disagreement is the cost of not waiting, stated in words rather than
+        in theory.
         """
         from predict import transcribe_timed
         from verdict import judge_words, summarise
@@ -338,6 +364,7 @@ class Session:
                                         self.extractor, self.audio,
                                         self.device)
         full = judge_words(self.words, heard, times)
+
         rows, agree = [], 0
         for i, word in enumerate(self.words):
             a = self.decided.get(i)
