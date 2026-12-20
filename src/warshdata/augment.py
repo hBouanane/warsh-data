@@ -47,9 +47,9 @@ class AugmentConfig:
     tail_seconds: tuple = (0.0, 0.8)
 
     noise_prob: float = 0.7
-    #: Signal-to-noise in dB, uniformly chosen.  Down to 0 dB, i.e. noise as
-    #: loud as the recitation, because a phone in a room sometimes is that bad.
-    snr_db: tuple = (0.0, 30.0)
+    #: Signal-to-noise in dB, uniformly chosen.  The floor is 5 dB rather
+    #: than 0: see AUDIBLE below.
+    snr_db: tuple = (5.0, 30.0)
 
     reverb_prob: float = 0.4
     #: Decay time of the simulated room, seconds.
@@ -70,7 +70,7 @@ class AugmentConfig:
     voice_shift: tuple = (1.08, 1.45)
 
     gain_prob: float = 0.6
-    gain_db: tuple = (-12.0, 6.0)
+    gain_db: tuple = (-9.0, 6.0)
 
     #: A phone microphone rolls off the extremes; so does any codec in the way.
     band_prob: float = 0.5
@@ -87,6 +87,31 @@ class AugmentConfig:
     #: Someone running out of breath towards the end of a phrase. Never seen
     #: in the corpus, which is fifteen professionals.
     breath_prob: float = 0.25
+
+
+AUDIBLE = """Why the quiet end of every range stops where it does.
+
+Attenuating a clip towards nothing while the label still lists every phoneme
+does not teach the model that quiet means absent. It teaches the model to
+emit a sound it cannot hear: CTC has to produce that token from whatever is
+in the signal, so it learns to fill the expected phoneme in from context.
+
+For a recitation checker that is the one unrecoverable failure. A model that
+hallucinates the expected vowel out of noise can never report that the vowel
+was dropped, and every real error becomes a silent pass -- the opposite of
+what this exists to do.
+
+So each range stops where a short vowel still survives in the signal:
+ * noise at 5 dB SNR rather than 0, where a vowel between two consonants is
+   genuinely gone,
+ * gain down 9 dB rather than 12,
+ * the breath fade to -12 dB rather than -18, which was an eighth of the
+   amplitude by the end of the phrase.
+A stretched clip gets 12 dB; see _gentle.
+
+Still far below studio, and still covering someone reciting quietly into a
+phone across the room.
+"""
 
 
 def pad_silence(wave: np.ndarray, rng: random.Random,
@@ -114,7 +139,7 @@ def pad_silence(wave: np.ndarray, rng: random.Random,
     return np.concatenate(parts)
 
 
-def add_noise(wave: np.ndarray, rng: random.Random, snr_db: tuple = (0.0, 30.0),
+def add_noise(wave: np.ndarray, rng: random.Random, snr_db: tuple = (5.0, 30.0),
               noise: Optional[np.ndarray] = None) -> np.ndarray:
     """Mix noise in at a chosen signal-to-noise ratio.
 
@@ -325,7 +350,7 @@ def _ffmpeg_filter(wave: np.ndarray, chain: str) -> np.ndarray:
 
 
 def apply_gain(wave: np.ndarray, rng: random.Random,
-               gain_db: tuple = (-12.0, 6.0)) -> np.ndarray:
+               gain_db: tuple = (-9.0, 6.0)) -> np.ndarray:
     return (wave * (10 ** (rng.uniform(*gain_db) / 20))).astype(np.float32)
 
 
@@ -519,7 +544,7 @@ def codec(wave: np.ndarray, rng: random.Random,
 
 
 def breath_decay(wave: np.ndarray, rng: random.Random,
-                 floor_db: tuple = (-18.0, -4.0),
+                 floor_db: tuple = (-12.0, -4.0),
                  onset: tuple = (0.4, 0.8)) -> np.ndarray:
     """Fade the tail of a phrase, as someone running out of air does.
 

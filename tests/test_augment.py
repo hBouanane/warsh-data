@@ -241,3 +241,25 @@ def test_an_unstretched_clip_still_gets_the_full_chain(speech, monkeypatch):
     for seed in range(40):
         A.augment(speech, seed=seed, rate_now=3.6)
     assert set(ran) == {"codec", "breath_decay"}
+
+
+def test_nothing_in_the_chain_buries_a_vowel(speech):
+    """No seed may leave the recitation so quiet or so buried that a short
+    vowel is gone from the signal while the label still demands it.
+
+    That does not teach "quiet means absent" -- it teaches the model to emit
+    a phoneme it cannot hear, which is the one failure a checker must not
+    have: an error then becomes a silent pass.
+    """
+    power = float((speech.astype(np.float64) ** 2).mean())
+    for seed in range(60):
+        out = A.augment(speech, seed=seed)
+        ratio = float((out.astype(np.float64) ** 2).mean()) / power
+        assert ratio > 0.02, f"seed {seed} left the clip at {ratio:.3f} power"
+
+
+def test_the_quiet_ends_of_the_ranges_stay_where_they_were_judged():
+    c = A.AugmentConfig()
+    assert c.snr_db[0] >= 5.0
+    assert c.gain_db[0] >= -9.0
+    assert A._gentle(c).snr_db[0] >= 12.0
