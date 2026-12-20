@@ -342,6 +342,31 @@ def band_limit(wave: np.ndarray, rng: random.Random,
     return np.fft.irfft(spectrum, n=wave.size).astype(np.float32)
 
 
+def _gentle(config: AugmentConfig) -> AugmentConfig:
+    """The chain as it applies to a clip that has already been stretched.
+
+    What goes entirely: the codec, hard clipping, the breath fade and the
+    voice shift. The first two are the ones that click; the breath fade
+    quietens the end of a phrase that is already shorter than it was; and the
+    voice shift is a second resample on top of the stretch, which is where
+    "barely clear what he is saying" comes from.
+
+    What stays, softened: noise no worse than 12 dB signal-to-noise instead of
+    0, and a drier room. What stays untouched: band-limiting, gain and the
+    padding, none of which obscure the words.
+    """
+    from dataclasses import replace
+    return replace(
+        config,
+        codec_prob=0.0,
+        clip_prob=0.0,
+        breath_prob=0.0,
+        voice_prob=0.0,
+        snr_db=(max(config.snr_db[0], 12.0), config.snr_db[1]),
+        reverb_wet=(config.reverb_wet[0], min(config.reverb_wet[1], 0.3)),
+    )
+
+
 def augment(wave: np.ndarray, config: AugmentConfig = None,
             seed: Optional[int] = None,
             noises: Optional[Sequence[np.ndarray]] = None,
@@ -356,9 +381,22 @@ def augment(wave: np.ndarray, config: AugmentConfig = None,
     if out.size == 0:
         return out
 
+    stretched = False
     if rng.random() < config.speed_prob:
+        before = out.size
         out = change_tempo(out, rng, rate_now, config.target_rate,
                            config.max_factor)
+        stretched = abs(out.size - before) > before * 0.02
+
+    # A stretched clip is already hard to follow, and the damage does not add
+    # up gently: time-stretching leaves its own transients, and a codec at
+    # 12 kbit on top of them is where the clicks come from. The point of the
+    # fast clip is that the model hears fast recitation, which it cannot do
+    # through audio no listener can parse either. So a clip gets speed or the
+    # heavy end of the chain, not both.
+    if stretched:
+        config = _gentle(config)
+
     if rng.random() < config.voice_prob:
         out = change_voice(out, rng, config.voice_shift)
     if rng.random() < config.reverb_prob:

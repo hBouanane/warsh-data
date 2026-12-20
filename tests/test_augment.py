@@ -196,3 +196,48 @@ def test_a_silent_clip_does_not_divide_by_zero():
     silent = np.zeros(A.SAMPLE_RATE, dtype=np.float32)
     out = A.augment(silent, seed=5)
     assert np.all(np.isfinite(out))
+
+
+def test_a_stretched_clip_skips_the_effects_that_obscure_the_words(speech,
+                                                                   monkeypatch):
+    """Speed or the heavy end of the chain, never both.
+
+    Time-stretching leaves transients of its own, and a 12 kbit codec on top
+    of them is audibly a string of clicks -- a fast clip nobody can parse
+    teaches the model nothing about fast recitation.
+    """
+    real_tempo = A.change_tempo
+    marker = {}
+
+    def tempo(wave, *args, **kwargs):
+        out = real_tempo(wave, *args, **kwargs)
+        # The same 2% the chain itself uses: a 1% nudge obscures nothing.
+        marker["stretched"] = abs(out.size - wave.size) > wave.size * 0.02
+        return out
+
+    monkeypatch.setattr(A, "change_tempo", tempo)
+    ran = []
+    for name in ("codec", "breath_decay", "change_voice"):
+        monkeypatch.setattr(A, name,
+                            lambda w, *a, _n=name, **k: ran.append(_n) or w)
+
+    stretched = 0
+    for seed in range(40):
+        ran.clear()
+        marker.clear()
+        A.augment(speech, seed=seed, rate_now=3.6)
+        if marker.get("stretched"):
+            stretched += 1
+            assert not ran, f"seed {seed} stretched and also ran {ran}"
+    assert stretched, "no seed stretched the clip, so nothing was tested"
+
+
+def test_an_unstretched_clip_still_gets_the_full_chain(speech, monkeypatch):
+    monkeypatch.setattr(A, "change_tempo", lambda w, *a, **k: w)
+    ran = []
+    for name in ("codec", "breath_decay"):
+        monkeypatch.setattr(A, name,
+                            lambda w, *a, _n=name, **k: ran.append(_n) or w)
+    for seed in range(40):
+        A.augment(speech, seed=seed, rate_now=3.6)
+    assert set(ran) == {"codec", "breath_decay"}
