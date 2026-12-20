@@ -28,7 +28,7 @@ from typing import Optional, Sequence
 import numpy as np
 
 __all__ = ["AugmentConfig", "augment", "pad_silence", "add_noise", "reverb",
-           "change_speed", "apply_gain", "band_limit", "codec",
+           "change_tempo", "change_voice", "apply_gain", "band_limit", "codec",
            "breath_decay"]
 
 SAMPLE_RATE = 16000
@@ -58,8 +58,16 @@ class AugmentConfig:
     #: is what stops the room replacing the recitation.
     reverb_wet: tuple = (0.1, 0.5)
 
+    #: Tempo only. The voice stays where it is; see change_tempo.
     speed_prob: float = 0.5
-    speed: tuple = (0.85, 1.25)
+    target_rate: float = 11.5
+    max_factor: float = 2.2
+
+    #: A different speaker, pitch and formants together. The corpus is
+    #: fifteen adult men, so every woman and child using this is out of
+    #: distribution.
+    voice_prob: float = 0.25
+    voice_shift: tuple = (1.08, 1.45)
 
     gain_prob: float = 0.6
     gain_db: tuple = (-12.0, 6.0)
@@ -179,19 +187,141 @@ def _fft_convolve(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return out[:n]
 
 
-def change_speed(wave: np.ndarray, rng: random.Random,
-                 speed: tuple = (0.85, 1.25)) -> np.ndarray:
-    """Resample without pitch correction, which also shifts the voice.
+TARGET_RATE = 11.5
+"""Fastest speech rate to augment towards, in phonemes a second.
 
-    Deliberate: a different speaker's pitch is as useful a variation as a
-    different tempo, and both are cheap here.
+The corpus runs 3.6 to 5.9 and is entirely tartil -- not one reciter in it
+reads hadr. A model trained on it has never heard fast recitation, which is
+why reading quickly fails, and no amount of streaming or windowing changes
+that. Judged by ear from samples at 1.0 to 2.5 times: 11.5 is about where it
+stops sounding like a person reciting.
+"""
+
+MAX_FACTOR = 2.2
+"""Hard cap on the stretch, whatever rate it leaves.
+
+Rate alone does not predict how fast a recitation *sounds*. Al-Hussary at
+2.5 times is 9 phonemes a second and sounds faster than Benkirane at the
+same multiple reaching 11 -- a slow, deliberate style with long madd reads
+as rushed well before the phoneme count says so. So both bind: the target
+rate caps the fast reciters and this caps the slow ones.
+"""
+
+MIN_FACTOR = 0.85
+
+
+def change_tempo(wave: np.ndarray, rng: random.Random,
+                 rate_now: Optional[float] = None,
+                 target_rate: float = TARGET_RATE,
+                 max_factor: float = MAX_FACTOR,
+                 min_factor: float = MIN_FACTOR) -> np.ndarray:
+    """Stretch the recitation in time, leaving the voice where it is.
+
+    This used to resample, which moves tempo and pitch together, and the
+    docstring called that deliberate -- a different speaker's pitch being as
+    useful a variation as a different tempo. Listening says otherwise: at the
+    multiples needed to reach hadr it does not sound like a faster reciter,
+    it sounds like a child. A person reciting quickly does not develop a
+    higher voice.
+
+    So tempo moves on its own here, and the voice is a separate augmentation
+    with a range of its own.
+
+    The factor is drawn from the clip's own speech rate where that is known,
+    not from a fixed multiplier: the same 2.0 takes the slowest reciter to a
+    plausible 7 phonemes a second and the fastest to nearly 12, which nobody
+    produces.
     """
-    rate = rng.uniform(*speed)
-    if abs(rate - 1.0) < 1e-3:
+    if rate_now and rate_now > 0:
+        reach = min(max_factor, max(1.0, target_rate / rate_now))
+        factor = rng.uniform(min_factor, reach)
+    else:
+        factor = rng.uniform(min_factor, 1.6)
+    if abs(factor - 1.0) < 1e-3:
         return wave
-    n = max(1, int(wave.size / rate))
-    source = np.linspace(0, wave.size - 1, n)
-    return np.interp(source, np.arange(wave.size), wave).astype(np.float32)
+    return _ffmpeg_filter(wave, f"atempo={factor:.4f}") if factor <= 2.0 else \
+        _ffmpeg_filter(wave, f"atempo=2.0,atempo={factor / 2.0:.4f}")
+
+
+VOICE_SHIFT = (1.08, 1.45)
+"""Pitch-and-formant shift, for voices the corpus does not contain.
+
+Fifteen adult men recite this corpus. Every woman and every child using the
+app is out of distribution, and that is a real gap rather than a cosmetic
+one.
+
+Shifting pitch and formants together is what makes a voice sound like a
+different person rather than like a tape played fast, and the range matters:
+a woman's voice sits roughly 1.1 to 1.25 above a man's and a child's 1.25 to
+1.5. The old augmentation reached those ratios only as a side effect of
+stretching for tempo, at 2.0 and beyond, which is far outside any human
+voice -- hence the cartoon.
+
+Nothing here is written to disk. Augmentation happens per epoch so the model
+sees a different rendering each time, and a stored one would be both a
+memorisable artefact and, as you said, simply bad audio to keep.
+"""
+
+
+def change_voice(wave: np.ndarray, rng: random.Random,
+                 shift: tuple = VOICE_SHIFT) -> np.ndarray:
+    """Raise pitch and formants together, holding the duration.
+
+    Resampling alone shifts both but drags the tempo with it; the tempo is
+    then put back, so the speaker changes and the recitation does not.
+    """
+    k = rng.uniform(*shift)
+    if abs(k - 1.0) < 1e-3:
+        return wave
+    rate = int(SAMPLE_RATE * k)
+    back = 1.0 / k
+    chain = f"asetrate={rate},aresample={SAMPLE_RATE}"
+    while back < 0.5:                      # atempo's floor is 0.5
+        chain += ",atempo=0.5"
+        back /= 0.5
+    chain += f",atempo={back:.4f}"
+    return _ffmpeg_filter(wave, chain)
+
+
+def _ffmpeg_filter(wave: np.ndarray, chain: str) -> np.ndarray:
+    """Run one ffmpeg filter chain over raw PCM, in and out through pipes.
+
+    stdin is fed from a thread. Writing the samples inline deadlocks as soon
+    as they exceed the pipe buffer -- ffmpeg stops reading to write output
+    nobody is draining, and both ends wait.
+    """
+    import shutil
+    import subprocess
+    import threading
+
+    if wave.size < 256 or not shutil.which("ffmpeg"):
+        return wave
+    pcm = (np.clip(wave, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+    proc = subprocess.Popen(
+        ["ffmpeg", "-loglevel", "error", "-nostdin",
+         "-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "1", "-i", "pipe:0",
+         "-filter:a", chain,
+         "-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "1", "pipe:1"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def feed():
+        try:
+            proc.stdin.write(pcm)
+            proc.stdin.close()
+        except (BrokenPipeError, ValueError):
+            pass
+
+    writer = threading.Thread(target=feed, daemon=True)
+    writer.start()
+    try:
+        out, _ = proc.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        return wave
+    writer.join(timeout=1)
+    if not out:
+        return wave
+    return np.frombuffer(out, dtype="<i2").astype(np.float32) / 32767.0
 
 
 def apply_gain(wave: np.ndarray, rng: random.Random,
@@ -215,7 +345,8 @@ def band_limit(wave: np.ndarray, rng: random.Random,
 def augment(wave: np.ndarray, config: AugmentConfig = None,
             seed: Optional[int] = None,
             noises: Optional[Sequence[np.ndarray]] = None,
-            sample_rate: int = SAMPLE_RATE) -> np.ndarray:
+            sample_rate: int = SAMPLE_RATE,
+            rate_now: Optional[float] = None) -> np.ndarray:
     """Apply the chain. Order matters: speed and room before the microphone,
     noise and clipping after it, which is the order the real signal path has.
     """
@@ -226,7 +357,10 @@ def augment(wave: np.ndarray, config: AugmentConfig = None,
         return out
 
     if rng.random() < config.speed_prob:
-        out = change_speed(out, rng, config.speed)
+        out = change_tempo(out, rng, rate_now, config.target_rate,
+                           config.max_factor)
+    if rng.random() < config.voice_prob:
+        out = change_voice(out, rng, config.voice_shift)
     if rng.random() < config.reverb_prob:
         out = reverb(out, rng, config.rt60, sample_rate,
                      config.reverb_wet)

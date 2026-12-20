@@ -304,7 +304,11 @@ function tally(){
   $('bar').style.width=(100*done/clips.length)+'%';
   $('pos').textContent=`${i+1} / ${clips.length}`;
 }
-function mark(c){
+// Named `highlight`, not `mark`: `mark` is already the verdict-recording
+// function, the later definition won, and rendering a clip therefore called
+// the saver with the clip object -- printing [object Promise] where the
+// ayah should be, and posting a verdict nobody gave.
+function highlight(c){
   // Highlight the word the question is about. Being told "there is a stop
   // inside this clip" and having to find it by ear in thirty seconds of
   // recitation is a much harder question than being shown where to listen.
@@ -332,7 +336,7 @@ function draw(){
   $('card').innerHTML=`<div class="card">
     <div class="id">${c.segment_id}</div>
     <div class="meta">${(c.duration_seconds||0).toFixed(1)}s${c.note?' · '+c.note:''}</div>
-    ${c.label?`<div class="ar" dir="rtl" lang="ar">${mark(c)}</div>`:''}
+    ${c.label?`<div class="ar" dir="rtl" lang="ar">${highlight(c)}</div>`:''}
     <audio id="au" controls autoplay src="/api/clip/${encodeURIComponent(c.segment_id)}"></audio>
     <div class="btns">
       <button class="yes ${c.verdict==='yes'?'on':''}" onclick="mark('yes')">yes<kbd>1</kbd></button>

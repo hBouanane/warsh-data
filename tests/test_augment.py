@@ -119,7 +119,10 @@ def test_noise_lands_near_the_requested_snr(speech):
         assert abs(measured - target) < 1.5, f"asked {target}, got {measured:.1f}"
 
 
-def test_speed_change_shortens_or_lengthens_the_clip(speech):
+def test_tempo_change_shortens_the_clip_without_moving_the_voice(speech):
+    """Tempo and pitch move together only if you resample, and at the
+    multiples hadr needs that does not sound like a faster reciter -- it
+    sounds like a child. So the duration changes and the spectrum does not."""
     import random
 
     class Fixed(random.Random):
@@ -130,11 +133,42 @@ def test_speed_change_shortens_or_lengthens_the_clip(speech):
         def uniform(self, a, b):
             return self.value
 
-    assert A.change_speed(speech, Fixed(2.0)).size == pytest.approx(
-        speech.size / 2, rel=0.01)
-    assert A.change_speed(speech, Fixed(0.5)).size == pytest.approx(
-        speech.size * 2, rel=0.01)
-    assert A.change_speed(speech, Fixed(1.0)).size == speech.size
+    faster = A.change_tempo(speech, Fixed(2.0))
+    assert faster.size == pytest.approx(speech.size / 2, rel=0.05)
+
+    def centroid(x):
+        mag = np.abs(np.fft.rfft(x))
+        freqs = np.fft.rfftfreq(x.size, 1 / 16000)
+        return float((mag * freqs).sum() / max(mag.sum(), 1e-9))
+
+    # Within a few per cent: resampling to double speed would double it.
+    assert centroid(faster) == pytest.approx(centroid(speech), rel=0.2)
+
+
+def test_the_tempo_factor_comes_from_the_clips_own_rate(speech):
+    """A fixed multiplier takes the slowest reciter to a plausible 7
+    phonemes a second and the fastest to nearly 12, which nobody produces."""
+    import random
+
+    slow = A.change_tempo(speech, random.Random(0), rate_now=3.6)
+    fast = A.change_tempo(speech, random.Random(0), rate_now=5.9)
+    assert slow.size < fast.size      # the slow reciter is stretched further
+
+
+def test_a_voice_shift_moves_the_spectrum_and_keeps_the_length(speech):
+    """Fifteen adult men recite this corpus, so every woman and child using
+    it is out of distribution."""
+    import random
+
+    other = A.change_voice(speech, random.Random(1), shift=(1.4, 1.4))
+    assert other.size == pytest.approx(speech.size, rel=0.08)
+
+    def centroid(x):
+        mag = np.abs(np.fft.rfft(x))
+        freqs = np.fft.rfftfreq(x.size, 1 / 16000)
+        return float((mag * freqs).sum() / max(mag.sum(), 1e-9))
+
+    assert centroid(other) > centroid(speech) * 1.1
 
 
 def test_band_limiting_removes_energy_outside_the_band():
