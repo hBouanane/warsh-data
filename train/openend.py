@@ -1,0 +1,272 @@
+"""Clips that stop in the middle of a phrase.
+
+Every clip in the corpus ends at a waqf, because that is where the segmenter
+cut. So the model has never heard audio that stops anywhere else -- and a
+mid-phrase stop is what every streaming window is. Sliding a window over a
+recording puts the model out of distribution at the edge of every window,
+which no amount of window tuning repairs.
+
+These clips are the repair: the same audio, cut at a chosen sound, labelled
+with what was said up to that sound and with no stop token at the end.
+
+Three things make this safe to do, and each one was nearly a trap.
+
+**Forced alignment, not the model's transcript.** The label is known; only
+its timing is inferred. Cutting where the model *says* a word was would be
+pseudo-labelling, and its mistakes would compound into the next model.
+
+**The cut goes at a sound, not at a word.** My first version cut at word
+boundaries, which breaks on full idgham -- the final n of one word is
+absorbed into the next word's geminate, so the seam falls inside a single
+long consonant. Cutting at a phoneme boundary instead makes the problem
+disappear, because a geminate is already one token in this inventory
+(``rˤrˤ``, ``ll``, ``ʃʃ``), kept that way so CTC cannot collapse it. There
+is nothing to split.
+
+**The prefix of a label is already in continuous form.** A span query
+applies the pausal form only at its end, so every token before the last
+word is the connected reading -- the tanween sounded, the assimilation
+made. Truncating the token list is therefore enough; nothing needs
+re-phonemising. The one rule is to stay clear of the final word, whose
+ending is pausal and would be a lie in the middle of a phrase.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from typing import List, Optional, Sequence, Tuple
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from train_ctc import SAMPLE_RATE, Vocab  # noqa: E402
+
+PAUSE = "|"
+
+MARGIN = -0.10
+"""Where to cut, relative to the next sound's aligned start, in seconds.
+
+Negative: the seam goes *before* that start, because a CTC peak sits late and
+the aligned start is already past the real onset.
+
+This was first measured with the model as judge -- scoring 20 word-end cuts
+by whether it still read the last labelled sound -- and that measurement said
++80 ms. It was wrong, and wrong in an instructive way: the model's weakness
+is dropping sounds at the end of audio, so feeding it more of the *next*
+sound compensated for the weakness and scored well. A number that pleases the
+model and offends the ear. Listening to four takes per clip at -100, -60, -30
+and 0 ms, -100 was clean on all six and +80 audibly carried the next word's
+hamza.
+
+The lesson generalises past this constant: the model cannot be the judge of
+anything its own known failure would flatter.
+"""
+
+FADE = 0.005
+"""Seconds of fade at the seam.
+
+Without it every clip ends mid-cycle at a tenth of full scale or more, which
+is a step discontinuity and an audible click. A model offered a click at the
+end of every open clip would learn the click, not the speech -- the cheapest
+possible cue, and one that exists nowhere in real audio. Five milliseconds is
+below the scale of any phoneme, so it removes the step without shortening
+anything that was said.
+"""
+
+#: A plosive's closure is a natural seam: there is a real silence in the
+#: signal before the burst, so a cut landing a frame early or late falls in
+#: a gap rather than through a sound.
+PLOSIVES = {"b", "bb", "t", "tt", "d", "dd", "k", "kk", "q", "qq",
+            "tˤ", "tˤtˤ", "dˤ", "dˤdˤ", "ʔ"}
+
+#: Long vowels, where a cut truncates a madd. Harmless for the label -- the
+#: inventory does not record madd length, so ``a:`` is ``a:`` at two counts
+#: or six -- but it does leave a vowel audibly shorter than the reciter made
+#: it, so these are not preferred.
+LONG = {"a:", "i:", "u:", "aˤ:", "ɛ:"}
+
+
+def log_probs(model, extractor, wave: np.ndarray, device: str = "cpu"):
+    """``(log_probs, seconds_per_frame)`` for one clip.
+
+    The frame rate is measured, not assumed: this encoder stacks features and
+    then strides, and the product of the two is easy to get wrong by a factor
+    of two. The clip's own length divided by the frames it produced cannot be.
+    """
+    import torch
+
+    features = extractor([wave], sampling_rate=SAMPLE_RATE, return_tensors="pt")
+    features = {k: v.to(device) for k, v in features.items()}
+    with torch.no_grad():
+        logits = model(**features).logits[0]
+        logp = torch.log_softmax(logits.float(), dim=-1).cpu().numpy()
+    return logp, (wave.size / SAMPLE_RATE) / max(len(logp), 1)
+
+
+def forced_align(logp: np.ndarray, ids: Sequence[int],
+                 blank: int = 0) -> List[Tuple[int, int]]:
+    """Frames each label token owns, by Viterbi over the CTC label graph.
+
+    The graph is the label with a blank between every pair and at both ends;
+    a path may stay where it is, step on by one, or skip a blank to reach the
+    next token when that token differs from the one before it. The best path
+    through it is the alignment, and it is the *label's* alignment rather than
+    the model's opinion of what was said.
+
+    Returns ``(first_frame, last_frame)`` per token, both inclusive. An empty
+    list if the clip has fewer frames than the label needs.
+    """
+    if not len(ids):
+        return []
+    ext = [blank]
+    for token in ids:
+        ext += [int(token), blank]
+    frames, states = len(logp), len(ext)
+    if frames < states // 2:
+        return []
+
+    neg = -1e30
+    score = np.full((frames, states), neg, dtype=np.float64)
+    back = np.zeros((frames, states), dtype=np.int8)
+    score[0, 0] = logp[0, ext[0]]
+    if states > 1:
+        score[0, 1] = logp[0, ext[1]]
+
+    for t in range(1, frames):
+        stay = score[t - 1]
+        step = np.concatenate(([neg], score[t - 1, :-1]))
+        # A skip may only land on a non-blank whose predecessor token differs:
+        # two of the same phoneme in a row need the blank between them, which
+        # is the rule that keeps a geminate from collapsing.
+        skip = np.full(states, neg)
+        for s in range(2, states):
+            if ext[s] != blank and ext[s] != ext[s - 2]:
+                skip[s] = score[t - 1, s - 2]
+        best = np.vstack([stay, step, skip])
+        choice = best.argmax(axis=0)
+        score[t] = best[choice, np.arange(states)] + logp[t, ext]
+        back[t] = choice
+
+    state = states - 1 if score[-1, states - 1] >= score[-1, states - 2] \
+        else states - 2
+    walk = [0] * frames
+    for t in range(frames - 1, -1, -1):
+        walk[t] = state
+        state -= int(back[t, state])
+
+    out: List[Tuple[int, int]] = []
+    for i in range(len(ids)):
+        s = 2 * i + 1
+        owned = [t for t in range(frames) if walk[t] == s]
+        if not owned:
+            # The path never dwelt on it; place it where the walk passed by.
+            later = [t for t in range(frames) if walk[t] > s]
+            at = later[0] if later else frames - 1
+            out.append((at, at))
+        else:
+            out.append((owned[0], owned[-1]))
+    return out
+
+
+def token_spans(model, vocab: Vocab, extractor, wave: np.ndarray,
+                phonemes: str, device: str = "cpu"
+                ) -> List[Tuple[str, float, float]]:
+    """``(token, start, end)`` in seconds for each phoneme of the label."""
+    tokens = [t for t in phonemes.split() if t != PAUSE]
+    ids = [vocab.ids[t] for t in tokens if t in vocab.ids]
+    if len(ids) != len(tokens):          # a token this checkpoint never had
+        tokens = [t for t in tokens if t in vocab.ids]
+    logp, spf = log_probs(model, extractor, wave, device)
+    frames = forced_align(logp, ids)
+    if not frames:
+        return []
+    return [(tok, round(a * spf, 3), round((b + 1) * spf, 3))
+            for tok, (a, b) in zip(tokens, frames)]
+
+
+def cut_at(wave: np.ndarray, spans: Sequence[Tuple[str, float, float]],
+           index: int, margin: float = MARGIN,
+           fade: float = FADE) -> Tuple[np.ndarray, str]:
+    """Audio up to the end of token ``index``, and the label for it.
+
+    The seam is taken from where the *next* sound starts, not from where this
+    one is said to end. A CTC peak is late and its frames are a token's
+    ownership of the path rather than its acoustic extent, so the end of a
+    token underruns the sound -- which showed up on listening as clips whose
+    last labelled phoneme is not audibly there. A label naming a sound the
+    audio does not contain is the hallucination failure, and a cutter that
+    manufactures it is worse than no cutter.
+
+    ``margin`` is added on top and was measured, not guessed; see MARGIN.
+    """
+    end = (spans[index + 1][1] if index + 1 < len(spans) else spans[index][2])
+    cut = min(wave.size, int((end + margin) * SAMPLE_RATE))
+    out = wave[:cut].copy()
+    taper = min(int(fade * SAMPLE_RATE), out.size)
+    if taper > 1:
+        ramp = 0.5 * (1 + np.cos(np.linspace(0, np.pi, taper)))
+        out[-taper:] = (out[-taper:] * ramp).astype(out.dtype)
+    return out, " ".join(tok for tok, _, _ in spans[: index + 1])
+
+
+def word_ends(span_ref: str, riwayah: str = "warsh") -> List[int]:
+    """Token indices that are the last sound of a word, for a span query.
+
+    The phonemiser numbers every sound and tells you which word it belongs
+    to, and its sound list is exactly our token list -- verified equal for a
+    real segment, 74 tokens to 74 sounds. So a word boundary in the label is
+    a lookup rather than a guess.
+
+    A word end is the cut to prefer. A mid-word cut is arguably the more
+    honest simulation, since a streaming window knows nothing about words,
+    but it asks a person checking the clip by ear to judge half a word, and
+    it is the harder case to be sure we labelled correctly. Words first,
+    then sounds for the edge cases.
+    """
+    from quranic_phonemizer import Phonemizer
+
+    result = Phonemizer(riwayah=riwayah).analyse(span_ref)
+    last: dict = {}
+    for i, sound in enumerate(result.sounds):
+        last[sound.word_id] = i
+    return sorted(last.values())
+
+
+def candidates(spans: Sequence[Tuple[str, float, float]],
+               keep_last_words: int = 1,
+               min_seconds: float = 1.5,
+               min_tail: float = 0.5,
+               ends: Optional[Sequence[int]] = None) -> List[int]:
+    """Token indices it is sensible to cut after, best first.
+
+    Rejected outright: anything in the final stretch of the clip, whose
+    ending is in pausal form and would be a lie mid-phrase; anything so early
+    the clip is not worth training on; anything so late there is nothing left
+    to cut off.
+
+    Preferred, in order: a cut before a plosive, where the closure gives a
+    real silence to land in; then anything that is not a long vowel; then the
+    rest.
+    """
+    if not spans:
+        return []
+    total = spans[-1][2]
+    usable = [i for i in range(len(spans) - 1)
+              if spans[i][2] >= min_seconds
+              and total - spans[i][2] >= min_tail]
+    # Keep clear of the last word. Word boundaries are not in the token list,
+    # so this approximates one: the tail of the clip, in seconds.
+    if keep_last_words:
+        usable = [i for i in usable if total - spans[i][2] >= 0.6]
+
+    at_word_end = set(ends or ())
+
+    def rank(i: int) -> tuple:
+        nxt = spans[i + 1][0]
+        return (0 if i in at_word_end else 1,
+                0 if nxt in PLOSIVES else 1 if spans[i][0] not in LONG else 2,
+                -(spans[i][2]))
+
+    return sorted(usable, key=rank)
