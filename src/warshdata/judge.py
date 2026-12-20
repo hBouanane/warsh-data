@@ -259,6 +259,8 @@ PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
  .id{font:600 .85rem ui-monospace,monospace}
  .meta{color:var(--dim);font-size:.82rem;margin:.2rem 0 .6rem}
  .ar{font-size:1.5rem;line-height:2.2;margin:.4rem 0}
+ .at{background:#fde68a;color:#78350f;border-radius:.25rem;padding:0 .2rem;
+     box-shadow:0 0 0 2px #fde68a}
  audio{width:100%;height:36px;margin:.4rem 0}
  .btns{display:flex;gap:.5rem;margin-top:.8rem;flex-wrap:wrap}
  button{font:inherit;padding:.5rem 1.1rem;border-radius:8px;border:1px solid var(--line);
@@ -302,6 +304,15 @@ function tally(){
   $('bar').style.width=(100*done/clips.length)+'%';
   $('pos').textContent=`${i+1} / ${clips.length}`;
 }
+function mark(c){
+  // Highlight the word the question is about. Being told "there is a stop
+  // inside this clip" and having to find it by ear in thirty seconds of
+  // recitation is a much harder question than being shown where to listen.
+  if(!c.stop_at_word || !c.stop_at_word.length) return c.label;
+  const at = new Set(c.stop_at_word);
+  return c.label.split(' ').map((w,i) =>
+    at.has(i) ? `<span class="at">${w}</span>` : w).join(' ');
+}
 function warm(){
   for(let k=i+1;k<Math.min(i+4,clips.length);k++){
     const a=new Audio(); a.preload='auto';
@@ -321,7 +332,7 @@ function draw(){
   $('card').innerHTML=`<div class="card">
     <div class="id">${c.segment_id}</div>
     <div class="meta">${(c.duration_seconds||0).toFixed(1)}s${c.note?' · '+c.note:''}</div>
-    ${c.label?`<div class="ar" dir="rtl" lang="ar">${c.label}</div>`:''}
+    ${c.label?`<div class="ar" dir="rtl" lang="ar">${mark(c)}</div>`:''}
     <audio id="au" controls autoplay src="/api/clip/${encodeURIComponent(c.segment_id)}"></audio>
     <div class="btns">
       <button class="yes ${c.verdict==='yes'?'on':''}" onclick="mark('yes')">yes<kbd>1</kbd></button>

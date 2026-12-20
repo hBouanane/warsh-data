@@ -1,0 +1,228 @@
+"""Judge a recitation word by word, not phoneme by phoneme.
+
+A phoneme-level report is unusable. Two flags on a correct reading --
+
+    at 83: said 'i:', expected 'i j'
+    at 167: dropped 'n'
+
+-- ask the reciter to map an IPA position back onto a word they were reading
+rather than hearing, and both of those are the same sound written two ways.
+Nothing was wrong. A checker that reports them is a checker people turn off.
+
+So the unit is the word, and the question for each is the one a teacher asks:
+*is this the word they meant?* A word whose consonants are right and whose
+vowels differ only in length was said correctly. A word with a consonant
+wrong is a different word.
+
+The line is drawn at the consonant skeleton, which is also where the riwayat
+differ. Dropping or adding a hamza is not a small thing -- it is most of what
+separates Warsh from Hafs -- so it counts as a consonant error even when a
+single phoneme is involved. Vowel length, by contrast, is madd: worth saying,
+never worth calling the word wrong.
+
+Three outcomes:
+
+    ok      the word they meant, said correctly
+    minor   the right word; the madd or the tanween differs
+    wrong   a different word
+
+The middle one exists because madd is the single largest source of
+disagreement between this inventory and a human reader, and because the
+inventory cannot represent it anyway: a: is a: whether held two counts or
+six.
+"""
+
+from __future__ import annotations
+
+import difflib
+from typing import Dict, List, Optional, Sequence, Tuple
+
+VOWELS = {"a", "i", "u", "a:", "i:", "u:", "aˤ:", "ɛ:"}
+
+LENGTH = {"a:": "a", "i:": "i", "u:": "u", "aˤ:": "a", "ɛ:": "a"}
+"""Long to short. Madd is a duration, and the inventory does not carry it."""
+
+SAME_SOUND = {
+    ("i", "j"): "i:",
+    ("u", "w"): "u:",
+}
+"""Sequences that are one sound written as two.
+
+A yaa after a kasra with no vowel of its own *is* the long i -- ``i j`` and
+``i:`` are the same thing, and which one comes out depends on how the text
+was pointed, not on what was said. Same for waw after damma. These produced
+the flag quoted above.
+"""
+
+ALLOPHONES = {
+    "ŋ": "n", "ñ": "n", "m̃": "m", "w̃": "w", "j̃": "j",
+    "rˤ": "r", "rˤrˤ": "rr", "lˤ": "l", "lˤlˤ": "ll",
+    "ʔ̞": "ʔ",
+    "Q": None,
+}
+"""Sounds a tajweed rule produces from a letter, folded back to the letter.
+
+Ikhfa, idgham, iqlab, ghunna, tafkheem, tashil, qalqalah. The letter is the
+same; the rule changed how it is said. ``ʔ̞`` folds to ``ʔ`` rather than
+vanishing: tashil softens a hamza, it does not remove it, and a hamza that
+is simply absent is a different reading.
+"""
+
+STRICT = {"sˤ", "dˤ", "tˤ", "ðˤ", "sˤsˤ", "dˤdˤ", "tˤtˤ", "ðˤðˤ", "ʔ", "|"}
+"""Never folded away. Saad is not seen, and a stop is not optional."""
+
+
+def fold(tokens: Sequence[str]) -> List[str]:
+    """One token per sound, with rule-produced variants folded to the letter."""
+    out: List[str] = []
+    i = 0
+    tokens = list(tokens)
+    while i < len(tokens):
+        pair = (tokens[i], tokens[i + 1] if i + 1 < len(tokens) else None)
+        if pair in SAME_SOUND:
+            out.append(SAME_SOUND[pair])
+            i += 2
+            continue
+        token = tokens[i]
+        if token not in STRICT:
+            mapped = ALLOPHONES.get(token, token)
+            if mapped is None:
+                i += 1
+                continue
+            token = mapped
+        out.append(token)
+        i += 1
+    return out
+
+
+def skeleton(tokens: Sequence[str]) -> List[str]:
+    """The consonants, in order. What makes the word this word."""
+    return [t for t in fold(tokens) if t not in VOWELS]
+
+
+def shorten(tokens: Sequence[str]) -> List[str]:
+    """Folded, with every vowel reduced to its short form."""
+    return [LENGTH.get(t, t) for t in fold(tokens)]
+
+
+NASALS = {"n", "m"}
+
+
+def _only_final_nasal(want: Sequence[str], got: Sequence[str]) -> bool:
+    """Whether the sole difference is a nasal at the end of the word.
+
+    That is tanween, and tanween drops at a stop: a reciter who pauses on
+    a word says it without the final n, correctly. The same n in the middle
+    of a word is a letter and is not covered here.
+    """
+    if list(want[:-1]) != list(got) or not want:
+        return False
+    return want[-1] in NASALS
+
+
+def word_verdict(expected: Sequence[str],
+                 heard: Sequence[str]) -> Tuple[str, str]:
+    """``(outcome, detail)`` for one word."""
+    want_bones, got_bones = skeleton(expected), skeleton(heard)
+    if want_bones != got_bones:
+        if _only_final_nasal(want_bones, got_bones):
+            return "minor", "tanween dropped -- correct at a stop"
+        if _only_final_nasal(got_bones, want_bones):
+            return "minor", "tanween sounded -- correct when continuing"
+        lost = [t for t in want_bones if t not in got_bones]
+        added = [t for t in got_bones if t not in want_bones]
+        if added and not lost:
+            return "wrong", f"added {' '.join(added)}"
+        if lost and not added:
+            return "wrong", f"missing {' '.join(lost)}"
+        return "wrong", "a different word"
+
+    if shorten(expected) == shorten(heard):
+        if fold(expected) == fold(heard):
+            return "ok", ""
+        return "minor", "held a different length"
+    return "minor", "the madd differs"
+
+
+def judge_words(words: Sequence[Dict[str, str]], heard: str,
+                times: Optional[Sequence[float]] = None
+                ) -> List[Dict[str, object]]:
+    """Attribute the heard phonemes to the reference words, then judge each.
+
+    The alignment is done once over the whole clip, because a word's own
+    boundaries are not audible -- the reciter does not pause between words --
+    and aligning each separately would let one insertion shift every
+    following word.
+    """
+    spans, pos = [], 0
+    for word in words:
+        n = len(word["phonemes"].split())
+        spans.append((pos, pos + n))
+        pos += n
+
+    want = " ".join(w["phonemes"] for w in words).split()
+    got = heard.split()
+
+    # expected position -> the heard tokens aligned to it
+    # Indices rather than tokens, so each word can also be given the span of
+    # audio it was heard in -- a flagged word the reciter cannot replay is
+    # one they have to take on trust.
+    mapped: List[List[int]] = [[] for _ in want]
+    trailing: List[int] = []
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
+            a=want, b=got, autojunk=False).get_opcodes():
+        if tag in ("equal", "replace"):
+            for k, idx in enumerate(range(i1, i2)):
+                lo = j1 + k
+                if lo < j2:
+                    mapped[idx].append(lo)
+            for extra in range(j1 + (i2 - i1), j2):
+                if i2 - 1 < len(mapped):
+                    mapped[i2 - 1].append(extra)
+        elif tag == "insert":
+            if i1 < len(mapped):
+                mapped[i1] = list(range(j1, j2)) + mapped[i1]
+            else:
+                trailing += list(range(j1, j2))
+    if trailing and mapped:
+        mapped[-1] += trailing
+
+    out = []
+    for word, (lo, hi) in zip(words, spans):
+        expected = word["phonemes"].split()
+        where = [i for group in mapped[lo:hi] for i in group]
+        heard_here = [got[i] for i in where if i < len(got)]
+        outcome, detail = word_verdict(expected, heard_here)
+        entry = {"text": word["text"], "ref": word.get("ref"),
+                 "verdict": outcome, "detail": detail,
+                 "expected": " ".join(expected),
+                 "heard": " ".join(heard_here)}
+        if times and where:
+            first = min(where)
+            last = max(where)
+            if first < len(times):
+                # A little either side: a phoneme cut exactly at its onset is
+                # hard to recognise played back on its own.
+                entry["start"] = round(max(0.0, times[first] - 0.15), 3)
+                entry["end"] = round((times[last] if last < len(times)
+                                      else times[-1]) + 0.35, 3)
+        out.append(entry)
+    return out
+
+
+def summarise(judged: Sequence[Dict[str, object]]) -> Dict[str, object]:
+    """Counts, and a sentence a person can act on."""
+    wrong = [w for w in judged if w["verdict"] == "wrong"]
+    madd = [w for w in judged if w["verdict"] == "minor"]
+    if not wrong and not madd:
+        line = "Every word matched."
+    elif not wrong:
+        line = (f"All {len(judged)} words were the right words. "
+                f"{len(madd)} differ on length or tanween only.")
+    else:
+        names = ", ".join(str(w["text"]) for w in wrong[:3])
+        line = f"{len(wrong)} word(s) differ: {names}"
+        if len(wrong) > 3:
+            line += f" and {len(wrong) - 3} more"
+    return {"words": len(judged), "wrong": len(wrong), "madd": len(madd),
+            "line": line}

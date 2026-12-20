@@ -29,8 +29,10 @@ from typing import Optional, Sequence
 from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from predict import (differences, load_model, read_audio, soften,  # noqa: E402
-                     transcribe)
+from stream import Session, pcm16_to_float
+from verdict import judge_words, summarise
+from predict import (differences, load_model, read_audio,  # noqa: E402
+                     soften, transcribe_timed)
 from train_ctc import per  # noqa: E402
 
 STATE: dict = {}
@@ -87,10 +89,51 @@ def surah_list() -> list:
     return out
 
 
+def word_faults(words: list, heard: str, tolerant: bool = False) -> list:
+    """Which words the mismatches fall in, so the Arabic can be marked up.
+
+    A list of phoneme flags is hard to act on: the reciter has to map
+    "expected m, heard n" back onto the text themselves, in a script whose
+    letters they may be reading rather than hearing. Marking the word is the
+    whole difference between a report and a correction.
+
+    Each word is scored by the phonemes that belong to it, so the alignment
+    is done once over the clip and then attributed. An insertion is charged
+    to the word it falls before, because a reciter who adds a sound has added
+    it somewhere, and the word after is the one they were heading for.
+    """
+    import difflib
+
+    spans, pos = [], 0
+    for i, word in enumerate(words):
+        n = len((soften(word["phonemes"]) if tolerant
+                 else word["phonemes"]).split())
+        spans.append((pos, pos + n, i))
+        pos += n
+
+    want = " ".join((soften(w["phonemes"]) if tolerant else w["phonemes"])
+                    for w in words).split()
+    got = (soften(heard) if tolerant else heard).split()
+
+    faults = {}
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
+            a=want, b=got, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        lo, hi = (i1, max(i2, i1 + 1))
+        for start, end, idx in spans:
+            if start < hi and end > lo:
+                faults[idx] = "extra" if tag == "insert" else (
+                    "missing" if tag == "delete" else "wrong")
+    return [{"text": w["text"], "ref": w["ref"], "fault": faults.get(i)}
+            for i, w in enumerate(words)]
+
+
 def check(audio_path: Path, ref: str) -> dict:
     wave = read_audio(audio_path)
-    heard = transcribe(STATE["model"], STATE["vocab"], STATE["extractor"],
-                       wave, STATE["device"])
+    heard, times = transcribe_timed(STATE["model"], STATE["vocab"],
+                                    STATE["extractor"], wave, STATE["device"])
+    STATE["last_wave"] = wave
     out = {"heard": heard, "seconds": round(wave.size / 16000, 1)}
     if not ref:
         return out
@@ -103,6 +146,11 @@ def check(audio_path: Path, ref: str) -> dict:
 
     out["expected"] = expected
     out["arabic"] = " ".join(w["text"] for w in words)
+    judged = judge_words(words, heard, times)
+    out["judged"] = judged
+    out["summary"] = summarise(judged)
+    # The phoneme view stays, behind a toggle: it is what to look at when the
+    # word view says something surprising.
     for name, want, got in (("strict", expected, heard),
                             ("tolerant", soften(expected), soften(heard))):
         out[name] = {"match": round(1.0 - per(want, got), 3),
@@ -163,6 +211,10 @@ def _handler():
         def log_message(self, *a):
             pass
 
+        def _json(self, body):
+            self._send(200, json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                       "application/json; charset=utf-8")
+
         def _send(self, code, body: bytes, ctype):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
@@ -172,6 +224,36 @@ def _handler():
 
         def do_GET(self):
             url = urlparse(self.path)
+            if url.path == "/api/live":
+                q = parse_qs(url.query)
+                sess = STATE.get("session")
+                if sess is None:
+                    self._json({"error": "no session"})
+                    return
+                if (q.get("done") or [""])[0] == "1":
+                    sess.finish()
+                self._json(sess.state())
+                return
+            if url.path == "/api/slice":
+                import io as _io
+
+                import soundfile as _sf
+                q = parse_qs(url.query)
+                wave = STATE.get("last_wave")
+                if wave is None:
+                    self._send(404, b"nothing recorded", "text/plain")
+                    return
+                start = float((q.get("start") or ["0"])[0])
+                end = float((q.get("end") or ["0"])[0])
+                lo = max(0, int(start * 16000))
+                hi = min(wave.size, int(end * 16000))
+                if hi <= lo:
+                    self._send(400, b"empty span", "text/plain")
+                    return
+                buf = _io.BytesIO()
+                _sf.write(buf, wave[lo:hi], 16000, format="WAV")
+                self._send(200, buf.getvalue(), "audio/wav")
+                return
             if url.path == "/api/surahs":
                 self._send(200, json.dumps(surah_list(),
                            ensure_ascii=False).encode("utf-8"),
@@ -195,6 +277,33 @@ def _handler():
 
         def do_POST(self):
             url = urlparse(self.path)
+            if url.path == "/api/live/start":
+                q = parse_qs(url.query)
+                ref = (q.get("ref") or [""])[0]
+                try:
+                    _, words = expected_for(ref)
+                except Exception as exc:
+                    self._json({"error": str(exc)})
+                    return
+                STATE["session"] = Session(words, STATE["model"],
+                                           STATE["vocab"], STATE["extractor"],
+                                           STATE["device"])
+                self._json({"ok": True, "words": len(words)})
+                return
+            if url.path == "/api/live/feed":
+                sess = STATE.get("session")
+                if sess is None:
+                    self._json({"error": "no session"})
+                    return
+                length = int(self.headers.get("Content-Length") or 0)
+                sess.feed(pcm16_to_float(self.rfile.read(length)))
+                if sess.due():
+                    # On this thread: the server is threading, so a slow pass
+                    # does not block the next chunk arriving, and running it
+                    # here means the answer is ready for the next poll.
+                    sess.advance()
+                self._json(sess.state())
+                return
             if url.path == "/api/keep":
                 q = parse_qs(url.query)
                 one = lambda k: (q.get(k) or [""])[0]
@@ -265,6 +374,24 @@ PAGE = r"""<!doctype html>
           letter-spacing: .06em; color: var(--dim); font-weight: 600; }
  .ph { font-family: ui-monospace, monospace; font-size: .86rem;
        word-break: break-word; flex: 1; }
+ .w { padding: 0 .15rem; border-radius: .25rem; }
+ .w.wrong { background: #fecdd3; box-shadow: 0 0 0 2px #fecdd3; cursor: pointer; }
+ .w.minor { background: #fef3c7; box-shadow: 0 0 0 2px #fef3c7; cursor: pointer; }
+ .w.waiting { color: #a8a29e; }
+ .pl { font-style: normal; font-size: .6rem; opacity: .55; margin: 0 .15rem; }
+ .summary { font-size: 1.05rem; font-weight: 600; padding: .6rem .8rem;
+            border-radius: .4rem; margin: 0 0 .6rem; }
+ .summary.clean { background: #dcfce7; color: #14532d; }
+ .summary.flagged { background: #ffe4e6; color: #881337; }
+ .ar2 { font-size: 1.2rem; padding: .25rem .5rem; }
+ .tag { font-size: .75rem; padding: .1rem .4rem; border-radius: .25rem;
+        text-align: center; }
+ .tag.wrong { background: #fecdd3; color: #881337; }
+ .tag.minor { background: #fef3c7; color: #78350f; }
+ td { border-bottom: 1px solid #f5f5f4; padding: .3rem .4rem;
+      vertical-align: middle; }
+ details { margin: .4rem 0 0; }
+ summary { cursor: pointer; color: #57534e; font-size: .85rem; }
  .verdicts { display: grid; grid-template-columns: 1fr 1fr; gap: .8rem;
              margin-top: 1rem; }
  @media (max-width: 40rem) { .verdicts { grid-template-columns: 1fr; } }
@@ -299,6 +426,7 @@ reciter's tajweed.</p>
   <button id="rec" class="rec">● record</button>
   <input type="file" id="file" accept="audio/*" style="max-width:13rem">
   <button id="go" class="go">check</button>
+  <button id="live">live</button>
   <span class="hint" id="status">ready</span>
 </div>
 
@@ -389,32 +517,139 @@ $('go').onclick = async () => {
   $('go').disabled = false;
 };
 
-function verdict(name, v) {
-  const clean = v.flags.length === 0;
-  return `<div class="v ${clean ? 'clean' : 'flagged'}">
-    <h3>${name}</h3>
-    <div class="score">${v.match.toFixed(3)}</div>
-    <div class="hint">${clean ? 'nothing flagged' : v.flags.length + ' flag(s)'}</div>
-    ${v.flags.length ? '<ul>' + v.flags.map((f) => `<li>${f}</li>`).join('') + '</ul>' : ''}
-  </div>`;
+// ---- live mode -------------------------------------------------------
+// Raw PCM, not MediaRecorder: a WebM chunk after the first has no header and
+// no decoder will take it on its own.
+let ctx = null, node = null, stream = null, liveOn = false, pending = [];
+
+async function liveStart() {
+  const r = await (await fetch('/api/live/start?ref=' +
+    encodeURIComponent($('ref').value), { method: 'POST' })).json();
+  if (r.error) { $('out').innerHTML = `<p class="err">${r.error}</p>`; return; }
+
+  stream = await navigator.mediaDevices.getUserMedia({ audio: {
+    channelCount: 1, echoCancellation: false, noiseSuppression: false } });
+  ctx = new AudioContext({ sampleRate: 16000 });
+  const src = ctx.createMediaStreamSource(stream);
+  node = ctx.createScriptProcessor(4096, 1, 1);
+  node.onaudioprocess = (e) => {
+    if (!liveOn) return;
+    const f = e.inputBuffer.getChannelData(0);
+    const pcm = new Int16Array(f.length);
+    for (let i = 0; i < f.length; i++) {
+      pcm[i] = Math.max(-1, Math.min(1, f[i])) * 32767;
+    }
+    pending.push(pcm);
+  };
+  src.connect(node); node.connect(ctx.destination);
+  liveOn = true;
+  $('live').textContent = 'stop';
+  $('status').textContent = 'listening';
+  pump();
+}
+
+async function pump() {
+  while (liveOn) {
+    if (pending.length) {
+      const total = pending.reduce((n, c) => n + c.length, 0);
+      const buf = new Int16Array(total);
+      let at = 0;
+      for (const c of pending) { buf.set(c, at); at += c.length; }
+      pending = [];
+      try {
+        const st = await (await fetch('/api/live/feed',
+          { method: 'POST', body: buf.buffer })).json();
+        drawLive(st);
+      } catch (e) { /* a slow pass; the next chunk carries on */ }
+    }
+    await new Promise((r) => setTimeout(r, 400));
+  }
+}
+
+async function liveStop() {
+  liveOn = false;
+  $('live').textContent = 'live';
+  $('status').textContent = 'finishing';
+  if (node) { node.disconnect(); node = null; }
+  if (ctx) { await ctx.close(); ctx = null; }
+  if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
+  const st = await (await fetch('/api/live?done=1')).json();
+  drawLive(st);
+  $('status').textContent = 'done';
+}
+
+function drawLive(st) {
+  if (!st || st.error) return;
+  const cls = st.wrong ? 'flagged' : 'clean';
+  let html = `<div class="card">
+    <div class="summary ${cls}">${st.settled} of ${st.total} words &middot;
+      ${st.wrong} wrong &middot; ${st.minor} minor</div>
+    <div class="ar" dir="rtl" lang="ar">${st.words.map((w) =>
+      w.state === 'waiting'
+        ? `<span class="w waiting">${w.text}</span>`
+        : wordHTML(w)).join(' ')}</div>
+    <div class="hint">${st.seconds}s heard &middot; ${st.passes} passes
+      &middot; last pass ${st.lag}s. Grey words are not yet reached.</div>
+    </div>`;
+  $('out').innerHTML = html;
+}
+
+$('live').onclick = () => (liveOn ? liveStop() : liveStart());
+
+function play(start, end) {
+  const a = new Audio(`/api/slice?start=${start}&end=${end}`);
+  a.play();
+}
+
+function wordHTML(w, i) {
+  const cls = w.verdict === 'ok' ? '' : w.verdict;
+  const can = (w.start !== undefined);
+  const tip = w.detail ? ` &mdash; ${w.detail}` : '';
+  return `<span class="w ${cls}" title="${w.ref || ''}${tip}"
+    ${can ? `onclick="play(${w.start},${w.end})"` : ''}
+    >${w.text}${can && w.verdict !== 'ok' ? '<i class="pl">&#9654;</i>' : ''}</span>`;
 }
 
 function draw(d) {
   if (d.error) { $('out').innerHTML = `<p class="err">${d.error}</p>`; return; }
   let html = '<div class="card">';
-  if (d.arabic) html += `<div class="ar" dir="rtl" lang="ar">${d.arabic}</div>`;
-  html += `<div class="row"><b>heard</b><span class="ph">${d.heard || '(nothing)'}</span></div>`;
-  if (d.expected) html += `<div class="row"><b>expected</b><span class="ph">${d.expected}</span></div>`;
-  html += `<div class="hint">${d.seconds}s</div>`;
-  if (d.strict) {
-    html += `<div class="verdicts">${verdict('every rule', d.strict)}
-             ${verdict('letters only', d.tolerant)}</div>`;
-    if (d.tolerant.flags.length < d.strict.flags.length) {
-      const n = d.strict.flags.length - d.tolerant.flags.length;
-      html += `<div class="note">${n} of the ${d.strict.flags.length} flags are
-        tajweed, not letters. The words were right.</div>`;
+
+  if (d.judged) {
+    const s = d.summary;
+    const clean = s.wrong === 0;
+    html += `<div class="summary ${clean ? 'clean' : 'flagged'}">${s.line}</div>`;
+    html += `<div class="ar" dir="rtl" lang="ar">${
+      d.judged.map(wordHTML).join(' ')}</div>`;
+    html += `<div class="hint">
+      ${s.wrong} word(s) differ &middot; ${s.madd} differ on madd or tanween only
+      &middot; ${s.words - s.wrong - s.madd} exact.
+      Click any marked word to hear what you said there.</div>`;
+    const detail = d.judged.filter((w) => w.verdict !== 'ok');
+    if (detail.length) {
+      html += '<details><summary>what differed, word by word</summary><table>';
+      for (const w of detail) {
+        html += `<tr><td class="ar2" dir="rtl">${w.text}</td>
+          <td class="tag ${w.verdict}">${w.verdict}</td>
+          <td class="hint">${w.detail}</td>
+          <td class="ph">expected <b>${w.expected}</b><br>heard <b>${
+            w.heard || '(nothing)'}</b></td>
+          <td>${w.start !== undefined
+            ? `<button onclick="play(${w.start},${w.end})">play</button>` : ''}</td>
+        </tr>`;
+      }
+      html += '</table></details>';
     }
+  } else if (d.arabic) {
+    html += `<div class="ar" dir="rtl" lang="ar">${d.arabic}</div>`;
   }
+
+  html += `<details><summary>phonemes</summary>
+    <div class="row"><b>heard</b><span class="ph">${d.heard || '(nothing)'}</span></div>
+    ${d.expected ? `<div class="row"><b>expected</b><span class="ph">${d.expected}</span></div>` : ''}
+    ${d.strict ? `<div class="hint">strict ${d.strict.match.toFixed(3)}
+      &middot; letters only ${d.tolerant.match.toFixed(3)}</div>` : ''}
+    </details>`;
+  html += `<div class="hint">${d.seconds}s</div>`;
   $('out').innerHTML = html + '</div>';
 }
 </script></body></html>

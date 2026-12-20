@@ -118,6 +118,22 @@ def _decode_with_ffmpeg(path: Path) -> np.ndarray:
 
 def transcribe(model, vocab: Vocab, extractor, wave: np.ndarray,
                device: str = "cpu") -> str:
+    return transcribe_timed(model, vocab, extractor, wave, device)[0]
+
+
+def transcribe_timed(model, vocab: Vocab, extractor, wave: np.ndarray,
+                     device: str = "cpu"):
+    """``(text, times)`` where times[i] is when phoneme i was heard, in seconds.
+
+    CTC gives an alignment for free. Each output frame votes for a phoneme or
+    for the blank, so the frame on which a phoneme first wins is the moment it
+    was heard -- no forced alignment pass needed.
+
+    The frame rate is measured from the output rather than assumed: this model
+    stacks features and then strides, and the product of those is easy to get
+    wrong by a factor of two. Dividing the clip's own length by the number of
+    frames cannot be wrong.
+    """
     import torch
 
     features = extractor([wave], sampling_rate=SAMPLE_RATE,
@@ -125,7 +141,19 @@ def transcribe(model, vocab: Vocab, extractor, wave: np.ndarray,
     features = {k: v.to(device) for k, v in features.items()}
     with torch.no_grad():
         logits = model(**features).logits
-    return vocab.decode(logits.argmax(-1)[0].cpu().tolist())
+    ids = logits.argmax(-1)[0].cpu().tolist()
+
+    seconds_per_frame = (wave.size / SAMPLE_RATE) / max(len(ids), 1)
+    tokens, times, previous = [], [], 0
+    for frame, token_id in enumerate(ids):
+        if token_id != previous and token_id != 0:
+            name = vocab.tokens[token_id - 1] if token_id - 1 < len(
+                vocab.tokens) else None
+            if name is not None:
+                tokens.append(name)
+                times.append(round(frame * seconds_per_frame, 3))
+        previous = token_id
+    return " ".join(tokens), times
 
 
 # --------------------------------------------------------------------------
