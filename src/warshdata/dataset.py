@@ -181,7 +181,9 @@ but waqf drops the final vowel and sakt keeps it.
 
 
 def _phonemes_for(index, rows: Sequence[Dict[str, Any]],
-                  pause: str = PAUSE) -> Optional[str]:
+                  pause: str = PAUSE,
+                  stops: Optional[Dict[str, Sequence[int]]] = None
+                  ) -> Optional[str]:
     """Phonemes for a run: each part phonemised apart, joined by the stop.
 
     I had this backwards, and it is worth writing down why, because the
@@ -232,10 +234,24 @@ def _phonemes_for(index, rows: Sequence[Dict[str, Any]],
         start, end = row.get("ref_start"), row.get("ref_end")
         if surah is None or start is None or end is None:
             return None
-        got = index.phonemes(surah, start, end)
-        if not got:
-            return None
-        parts.append(got)
+        # A stop the reciter made inside the segment, where the mushaf marks
+        # one and the reciter is one of those who follows it. The span is cut
+        # there and each piece becomes a part of its own, which is what gives
+        # the word before the stop its pausal form: the span query applies
+        # that at the span's end, and the end is now the marked word. The
+        # refs are word-level, so no new machinery is needed for this --
+        # which I had wrong, having assumed spans were verse-ranged.
+        bounds = [start]
+        for cut in stops.get(row["segment_id"], ()) if stops else ():
+            if 0 < cut < end - start:
+                bounds.append(start + cut)
+        bounds.append(end)
+
+        for first, last in zip(bounds, bounds[1:]):
+            got = index.phonemes(surah, first, last)
+            if not got:
+                return None
+            parts.append(got)
 
     if not parts:
         return None
@@ -257,12 +273,13 @@ def build_examples(index, rows: Sequence[Dict[str, Any]],
     corpus tilts towards long clips with pauses in them -- the opposite
     imbalance to the one being corrected.
     """
+    stops = (corrections or {}).get("stops") or {}
     out: List[Example] = []
     for row in rows:
         if corrections and dropped([row["segment_id"]], corrections,
                                    drop_sources):
             continue
-        phonemes = _phonemes_for(index, [row])
+        phonemes = _phonemes_for(index, [row], stops=stops)
         if not phonemes:
             continue
         if corrections:
@@ -299,7 +316,7 @@ def build_examples(index, rows: Sequence[Dict[str, Any]],
         ids = [r["segment_id"] for r in run]
         if corrections and dropped(ids, corrections, drop_sources):
             continue
-        phonemes = _phonemes_for(index, run)
+        phonemes = _phonemes_for(index, run, stops=stops)
         if not phonemes:
             continue
         if corrections:
@@ -463,8 +480,19 @@ def load_corrections(path: Optional[Path]) -> Dict[str, Any]:
     the reciter stopped -- but not at which word, and a stop token put at a
     guessed position would teach a stop that is not there. Twelve clips are
     not worth the risk of inventing their labels.
+
+    **The basmala verdict wins.** This used to check the stop flag first, and
+    that was a bug rather than a preference: twelve of the thirteen flagged
+    clips are the same clips marked basmala-yes, because they are surah
+    openings and the stop heard inside them is the one after the basmala.
+    The basmala fix already writes a stop at exactly that word --
+
+        BASMALA | <the rest of the label> |
+
+    -- so the flag is satisfied by the correction, and dropping the clip
+    threw away a hand-made label to avoid a problem the same label solved.
     """
-    out: Dict[str, Any] = {"basmala": set(), "drop": set()}
+    out: Dict[str, Any] = {"basmala": set(), "drop": set(), "stops": {}}
     if not path or not Path(path).exists():
         return out
     for line in Path(path).read_text(encoding="utf-8").splitlines():
@@ -474,11 +502,92 @@ def load_corrections(path: Optional[Path]) -> Dict[str, Any]:
         sid = row.get("segment_id")
         if not sid:
             continue
-        if row.get("waqf"):
-            out["drop"].add(sid)
-        elif row.get("verdict") == "yes":
+        if row.get("verdict") == "yes":
             out["basmala"].add(sid)
+        elif row.get("waqf"):
+            out["drop"].add(sid)
     return out
+
+
+STOP_MARK = "\u06d6"
+"""The only waqf sign this corpus's text carries.
+
+Checked across all 128,923 labels: of the marks in the Arabic Extended-A
+block only this one is a pause sign. The others are orthography -- U+06EC the
+rounded high stop on a hamzat wasl, U+06E5/E6 the small waw and yeh, U+06E2
+the small high meem for ikhfa, U+06DF the silent alef -- and counting them as
+stops would put a stop inside nearly every segment.
+"""
+
+#: Reciters whose stops follow the mushaf closely enough that a mark inside a
+#: label is taken as a real stop and labelled as one.
+STOP_FROM_MARK = ("rachid-belalya",)
+
+#: Reciters where a mark inside a label means the segment is unreliable and
+#: is dropped. Deban stops at the mark sometimes and breaks off elsewhere, so
+#: no rule fits him; sheim and lharraz are held out, where a wrong label
+#: costs a wrong score rather than a wrong model.
+DROP_ON_MARK = ("abdelaziz-sheim", "hicham-lharraz", "ahmad-deban")
+
+
+def mark_policy(rows: Iterable[Dict[str, Any]],
+                corrections: Optional[Dict[str, Any]] = None,
+                stop_from: Sequence[str] = STOP_FROM_MARK,
+                drop_on: Sequence[str] = DROP_ON_MARK,
+                mark: str = STOP_MARK) -> Dict[str, Any]:
+    """Apply the per-reciter rule for a stop mark sitting *inside* a label.
+
+    A mark at the end of a label is the ordinary case and needs no rule: the
+    segment was cut there, so the label already ends with a stop. What needs
+    deciding is a mark with words still to come after it, which says the
+    segmenter read through a place the mushaf marks as a stop.
+
+    Three answers, by reciter:
+
+    * ``stop_from`` -- the mark is believed, and the label is split there, so
+      the word carrying the mark takes its pausal form and a stop token
+      follows it.
+    * ``drop_on`` -- the mark is not trusted and the segment goes.
+    * everyone else -- nothing. Hussary and Abdulbasit were checked by ear at
+      229 and 110 such places and do not stop at them; a mark is where a
+      stop is *allowed*, not where one was made.
+
+    Hand-made basmala corrections are left alone, whichever rule a reciter is
+    under: they are the only labels in the corpus somebody listened to.
+    """
+    out: Dict[str, Any] = {"basmala": set(), "drop": set(), "stops": {}}
+    if corrections:
+        out["basmala"] = set(corrections.get("basmala", ()))
+        out["drop"] = set(corrections.get("drop", ()))
+        out["stops"] = dict(corrections.get("stops", {}))
+
+    stop_from, drop_on = set(stop_from), set(drop_on)
+    for row in rows:
+        slug = row.get("reciter_slug")
+        if slug not in stop_from and slug not in drop_on:
+            continue
+        sid = row.get("segment_id")
+        if not sid or sid in out["basmala"]:
+            continue
+        cuts = internal_marks(row.get("label") or "", mark)
+        if not cuts:
+            continue
+        if slug in drop_on:
+            out["drop"].add(sid)
+        else:
+            out["stops"][sid] = cuts
+    return out
+
+
+def internal_marks(label: str, mark: str = STOP_MARK) -> List[int]:
+    """Word offsets after which a stop mark appears, excluding the last word.
+
+    The returned offsets are cut points: ``[3]`` means the first three words
+    are one span and the rest another. A mark on the final word gives nothing
+    -- that is the label ending at a stop, which every label does.
+    """
+    words = label.split()
+    return [i + 1 for i, word in enumerate(words[:-1]) if mark in word]
 
 
 def apply_correction(phonemes: str, segment_id: str,

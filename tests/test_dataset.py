@@ -249,3 +249,71 @@ def test_the_same_joins_are_chosen_on_a_second_build():
     first = D.build_examples(FakeIndex(), rows, joins_per_single=0.5)
     second = D.build_examples(FakeIndex(), rows, joins_per_single=0.5)
     assert [e.example_id for e in first] == [e.example_id for e in second]
+
+
+# ------------------------------------------------------- stop marks in label
+
+MARK = D.STOP_MARK
+
+
+def _marked(slug="rachid-belalya", words=5, at=None, sid=None):
+    text = [f"word{i}" for i in range(words)]
+    if at is not None:
+        text[at] += MARK
+    return {"segment_id": sid or f"{slug}__011__0001", "source_id": f"{slug}/011",
+            "reciter_slug": slug, "surah_number": 11, "ref_start": 100,
+            "ref_end": 100 + words, "duration_seconds": 10.0,
+            "label": " ".join(text)}
+
+
+def test_a_mark_on_the_last_word_is_not_a_stop_inside():
+    """Every label ends at a stop, so a mark there is the ordinary case and
+    must not split anything -- otherwise nearly every segment splits."""
+    assert D.internal_marks(_marked(at=4)["label"]) == []
+    assert D.internal_marks(_marked(at=2)["label"]) == [3]
+
+
+def test_belalyas_mark_splits_the_label_and_the_others_are_dropped():
+    rows = [_marked("rachid-belalya", at=2),
+            _marked("ahmad-deban", at=2),
+            _marked("hicham-lharraz", at=2),
+            _marked("abdelaziz-sheim", at=2),
+            _marked("mahmoud-khalil-al-hussary", at=2)]
+    policy = D.mark_policy(rows)
+    assert policy["stops"] == {"rachid-belalya__011__0001": [3]}
+    assert policy["drop"] == {"ahmad-deban__011__0001",
+                              "hicham-lharraz__011__0001",
+                              "abdelaziz-sheim__011__0001"}
+
+
+def test_a_reciter_with_no_rule_keeps_a_mark_inside_untouched():
+    """A mark is where a stop is permitted, not where one was made: Hussary
+    was checked by ear at 229 such places and stops at none of them."""
+    policy = D.mark_policy([_marked("mahmoud-khalil-al-hussary", at=2)])
+    assert not policy["drop"] and not policy["stops"]
+
+
+def test_the_stop_goes_at_the_marked_word():
+    index = FakeIndex()
+    row = _marked(at=2)
+    got = D._phonemes_for(index, [row], stops={row["segment_id"]: [3]})
+    assert got == "w100 w101 w102 | w103 w104 |"
+    assert index.asked == [(11, 100, 103), (11, 103, 105)]
+
+
+def test_a_hand_made_basmala_label_outranks_every_drop_rule(tmp_path):
+    """Twelve of the thirteen clips flagged as having a stop inside them are
+    the openings marked basmala-yes, and the basmala fix writes the stop at
+    that very word. Dropping them threw away a listened-to label."""
+    path = tmp_path / "verdicts.jsonl"
+    path.write_text(json.dumps({"segment_id": "ahmad-deban__002__0000",
+                                "verdict": "yes", "waqf": True}) + "\n",
+                    encoding="utf-8")
+    corrections = D.load_corrections(path)
+    assert corrections["basmala"] == {"ahmad-deban__002__0000"}
+    assert not corrections["drop"]
+
+    # ...and the mark rule leaves it alone too, drop-group reciter or not.
+    policy = D.mark_policy([_marked("ahmad-deban", at=2,
+                                    sid="ahmad-deban__002__0000")], corrections)
+    assert not policy["drop"]
