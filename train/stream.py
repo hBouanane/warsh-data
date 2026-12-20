@@ -44,6 +44,18 @@ FINAL_WINDOW = 20.0
 """Seconds re-read by the closing pass. Bounded only because attention is
 quadratic -- 20 s costs 9.5 s on this GPU, which is tolerable once."""
 
+WARMUP = 3.0
+"""Seconds to hear before settling anything.
+
+The first pass has only one hop of audio -- 1.5 seconds -- and a
+bidirectional model given 1.5 seconds is a much worse model than the same one
+given nine. So the words at the very start, which a reciter is most likely to
+be reading carefully, were being judged on the least context of the whole
+recitation. Waiting for a few seconds costs nothing: the feedback is already
+a second or two behind, and nobody corrects the first word of an ayah before
+they have finished the second.
+"""
+
 CONTEXT = 2
 """Settled words kept in the window as context, and aligned against.
 
@@ -64,11 +76,21 @@ context are settled; the rest are there to be read, not judged.
 class Session:
     """One recitation in progress: audio in, a verdict per word out.
 
-    The reference words are matched left to right with a cursor that only
-    advances. A word once judged is not revisited, because the window will
-    slide past it and a later pass that no longer contains it would otherwise
-    appear to un-say it -- feedback that changes its mind is worse than
-    feedback that arrives late.
+    A verdict is shown as soon as the window has heard the word, and revised
+    whenever a later pass can see that word better.
+
+    I first made verdicts final, reasoning that feedback which changes its
+    mind is worse than feedback that arrives late. That was wrong. A word
+    judged on two seconds of audio was judged on the least context it will
+    ever have, and the audio that would settle it arrives a moment later --
+    so refusing to look again means keeping an answer we already know to be
+    the worse one. On the clip this was built against, live said a word was
+    wrong where one pass over the whole recording said it differed only by a
+    tanween, and the later audio was sitting there unused.
+
+    So a word stays open while the window can still reach it, and is revised
+    in place. Revisions are marked, so a corrected verdict reads as a
+    correction rather than as the checker contradicting itself.
     """
 
     def __init__(self, words: Sequence[Dict[str, str]], model, vocab,
@@ -80,8 +102,8 @@ class Session:
         self.window, self.hop = window, hop
 
         self.audio = np.zeros(0, dtype=np.float32)
-        self.cursor = 0                      # first word not yet settled
-        self.verdicts: List[Dict[str, object]] = []
+        self.cursor = 0                      # first word not yet judged
+        self.decided: Dict[int, Dict[str, object]] = {}
         self.heard = ""
         self.passes = 0
         self.lag = 0.0
@@ -97,12 +119,16 @@ class Session:
             self.audio = np.concatenate([self.audio, chunk])
 
     @property
+    def verdicts(self) -> List[Dict[str, object]]:
+        return [self.decided[i] for i in sorted(self.decided)]
+
+    @property
     def seconds(self) -> float:
         return self.audio.size / SAMPLE_RATE
 
     def due(self) -> bool:
         """Whether enough new audio has arrived to be worth another pass."""
-        if self._busy:
+        if self._busy or self.seconds < WARMUP:
             return False
         fresh = (self.audio.size - self._consumed) / SAMPLE_RATE
         return fresh >= self.hop
@@ -142,8 +168,10 @@ class Session:
             # earliest one, so no word sits on the cut.
             back = min(CONTEXT, self.cursor)
             start = 0
-            if back and self.verdicts:
-                earlier = self.verdicts[-back:]
+            if back:
+                earlier = [self.decided[i] for i in
+                           range(self.cursor - back, self.cursor)
+                           if i in self.decided]
                 starts = [w["start"] for w in earlier if "start" in w]
                 if starts:
                     start = int(min(starts) * SAMPLE_RATE)
@@ -209,12 +237,31 @@ class Session:
             if settle < back:
                 return
 
+            # Only words this pass settles for the first time.
+            #
+            # Re-judging an already-decided word from a later pass makes it
+            # worse. In a window that slides forward, a word's context
+            # *degrades* with time: when it is first settled it sits at the
+            # trailing edge with the whole window behind it, and every later
+            # pass has it nearer the leading cut, until its onset is gone.
+            # Revising the context words took two correct verdicts to wrong.
+            # The pass that first settles a word is its best view.
+            #
+            # Later audio still corrects earlier verdicts -- but it takes a
+            # pass over the whole recording to do it, not a sliding one. That
+            # is what finish() is for.
             for i in range(back, settle + 1):
+                index = self.cursor - back + i
+                if index < 0:
+                    continue
                 w = dict(judged[i])
                 if "start" in w:
                     w["start"] = round(w["start"] + offset, 3)
                     w["end"] = round(w["end"] + offset, 3)
-                self.verdicts.append(w)
+                was = self.decided.get(index)
+                if was and was.get("verdict") != w.get("verdict"):
+                    w["revised_from"] = was.get("verdict")
+                self.decided[index] = w
             last = judged[settle]
             if "end" in last:
                 self._settled_to = min(audio.size,
@@ -230,7 +277,7 @@ class Session:
         from predict import transcribe_timed
         from verdict import judge_words
 
-        if self.cursor >= len(self.words) or self.audio.size < SAMPLE_RATE // 4:
+        if self.audio.size < SAMPLE_RATE // 4:
             return
         # A longer window than the live passes use. Nobody is waiting now,
         # and a short window costs accuracy: reading the tail on its own the
@@ -239,42 +286,96 @@ class Session:
         # model. The live passes trade that for latency; the last one has no
         # reason to.
         width = int(max(self.window, FINAL_WINDOW) * SAMPLE_RATE)
-        back = min(CONTEXT, self.cursor)
+        # From the beginning wherever the recording fits. Anchoring this pass
+        # to the cursor defeats its purpose: it cut the word the cursor sat
+        # on and turned a correct verdict into a wrong one, which is the same
+        # mistake as the live passes but with no latency to excuse it.
+        back = 0
         start = 0
-        if back and self.verdicts:
-            starts = [w["start"] for w in self.verdicts[-back:] if "start" in w]
-            if starts:
-                start = int(min(starts) * SAMPLE_RATE)
-        if self.audio.size - start > width:
+        if self.audio.size > width:
             start = self.audio.size - width
-            back = 0
+            back = min(CONTEXT, self.cursor)
         tail = self.audio[start:]
         offset = start / SAMPLE_RATE
         heard, times = transcribe_timed(self.model, self.vocab,
                                         self.extractor, tail, self.device)
-        judged = judge_words(self.words[self.cursor - back:], heard, times)
-        for w in judged[back:]:
+        # Every word the closing window covers, decided ones included: this
+        # is the pass that has the later audio the live passes were missing,
+        # and the only one entitled to overrule them.
+        base = 0 if start == 0 else max(0, self.cursor - back)
+        if start == 0:
+            back = 0
+        judged = judge_words(self.words[base:], heard, times)
+        for i, w in enumerate(judged):
+            index = base + i
+            if index < 0:
+                continue
             w = dict(w)
             if "start" in w:
                 w["start"] = round(w["start"] + offset, 3)
                 w["end"] = round(w["end"] + offset, 3)
-            self.verdicts.append(w)
+            was = self.decided.get(index)
+            if was and was.get("verdict") != w.get("verdict"):
+                w["revised_from"] = was.get("verdict")
+            self.decided[index] = w
         self.cursor = len(self.words)
+
+    def compare(self) -> Dict[str, object]:
+        """The same audio judged twice: live, and in one pass at the end.
+
+        This is the measurement that says whether live mode can be trusted.
+        The recitation is identical, the model is identical, and the only
+        difference is how much of it was in view at the moment each word was
+        judged -- so any disagreement is the cost of not waiting, stated in
+        words rather than in theory.
+        """
+        from predict import transcribe_timed
+        from verdict import judge_words, summarise
+
+        if self.audio.size < SAMPLE_RATE // 2:
+            return {"error": "nothing recorded"}
+        heard, times = transcribe_timed(self.model, self.vocab,
+                                        self.extractor, self.audio,
+                                        self.device)
+        full = judge_words(self.words, heard, times)
+        rows, agree = [], 0
+        for i, word in enumerate(self.words):
+            a = self.decided.get(i)
+            b = full[i] if i < len(full) else None
+            same = bool(a and b and a.get("verdict") == b.get("verdict"))
+            agree += same
+            rows.append({
+                "text": word["text"], "ref": word.get("ref"), "same": same,
+                "live": (a or {}).get("verdict"),
+                "live_detail": (a or {}).get("detail"),
+                "live_heard": (a or {}).get("heard"),
+                "revised_from": (a or {}).get("revised_from"),
+                "full": (b or {}).get("verdict"),
+                "full_detail": (b or {}).get("detail"),
+                "full_heard": (b or {}).get("heard"),
+                "start": (b or {}).get("start"), "end": (b or {}).get("end"),
+            })
+        return {"rows": rows, "agree": agree, "total": len(self.words),
+                "heard": heard, "full_summary": summarise(full),
+                "live_summary": summarise(self.verdicts) if self.decided
+                                else None,
+                "seconds": round(self.seconds, 1)}
 
     def state(self) -> Dict[str, object]:
         settled = self.verdicts
         return {
             "seconds": round(self.seconds, 1),
             "settled": len(settled),
+            "revised": sum(1 for w in settled if "revised_from" in w),
             "total": len(self.words),
             "passes": self.passes,
             "lag": self.lag,
             "heard": self.heard,
             "words": [
-                {**w, "state": "done"} for w in settled
-            ] + [
-                {"text": w["text"], "ref": w.get("ref"), "state": "waiting"}
-                for w in self.words[self.cursor:]
+                {**self.decided[i], "state": "done"} if i in self.decided
+                else {"text": self.words[i]["text"],
+                      "ref": self.words[i].get("ref"), "state": "waiting"}
+                for i in range(len(self.words))
             ],
             "wrong": sum(1 for w in settled if w.get("verdict") == "wrong"),
             "minor": sum(1 for w in settled if w.get("verdict") == "minor"),

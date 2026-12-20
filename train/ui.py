@@ -241,6 +241,14 @@ def _handler():
                     sess.finish()
                 self._json(sess.state())
                 return
+            if url.path == "/api/compare":
+                sess = STATE.get("session")
+                if sess is None:
+                    self._json({"error": "no session"})
+                    return
+                STATE["last_wave"] = sess.audio
+                self._json(sess.compare())
+                return
             if url.path == "/api/slice":
                 import io as _io
 
@@ -385,7 +393,10 @@ PAGE = r"""<!doctype html>
  .w.wrong { background: #fecdd3; box-shadow: 0 0 0 2px #fecdd3; cursor: pointer; }
  .w.minor { background: #fef3c7; box-shadow: 0 0 0 2px #fef3c7; cursor: pointer; }
  .w.waiting { color: #a8a29e; }
+ tr.differs { background: #fffbeb; }
+ th { text-align: left; font-size: .78rem; color: #78716c; padding: .3rem .4rem; }
  .pl { font-style: normal; font-size: .6rem; opacity: .55; margin: 0 .15rem; }
+ .rev { font-style: normal; font-size: .7rem; color: #0369a1; margin: 0 .15rem; }
  .summary { font-size: 1.05rem; font-weight: 600; padding: .6rem .8rem;
             border-radius: .4rem; margin: 0 0 .6rem; }
  .summary.clean { background: #dcfce7; color: #14532d; }
@@ -582,7 +593,41 @@ async function liveStop() {
   if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
   const st = await (await fetch('/api/live?done=1')).json();
   drawLive(st);
+  $('status').textContent = 'comparing with one pass...';
+  const cmp = await (await fetch('/api/compare')).json();
+  drawCompare(cmp);
   $('status').textContent = 'done';
+}
+
+function drawCompare(c) {
+  if (!c || c.error) return;
+  const n = c.total - c.agree;
+  let html = `<div class="card">
+    <div class="summary ${n ? 'flagged' : 'clean'}">
+      Live and one-pass agree on ${c.agree} of ${c.total} words${
+        n ? ` &mdash; ${n} differ, and those are the cost of not waiting`
+          : ''}.</div>
+    <div class="hint">Same recording, same model. The only difference is how
+      much of it was in view when each word was judged. The one-pass column is
+      the one to trust.</div>
+    <table><tr><th></th><th>live</th><th>one pass</th><th></th></tr>`;
+  for (const r of c.rows) {
+    html += `<tr class="${r.same ? '' : 'differs'}">
+      <td class="ar2" dir="rtl">${r.text}</td>
+      <td class="tag ${r.live || ''}">${r.live || '&mdash;'}${
+        r.revised_from ? ` <span class="hint">(was ${r.revised_from})</span>` : ''}</td>
+      <td class="tag ${r.full || ''}">${r.full || '&mdash;'}</td>
+      <td>${r.start !== undefined && r.start !== null
+        ? `<button onclick="play(${r.start},${r.end})">play</button>` : ''}</td>
+    </tr>`;
+    if (!r.same) {
+      html += `<tr class="differs"><td></td><td colspan="3" class="ph">
+        live heard <b>${r.live_heard || '(nothing)'}</b><br>
+        one pass heard <b>${r.full_heard || '(nothing)'}</b></td></tr>`;
+    }
+  }
+  html += '</table></div>';
+  $('out').innerHTML += html;
 }
 
 function drawLive(st) {
@@ -590,7 +635,9 @@ function drawLive(st) {
   const cls = st.wrong ? 'flagged' : 'clean';
   let html = `<div class="card">
     <div class="summary ${cls}">${st.settled} of ${st.total} words &middot;
-      ${st.wrong} wrong &middot; ${st.minor} minor</div>
+      ${st.wrong} wrong &middot; ${st.minor} minor${
+        st.revised ? ` &middot; ${st.revised} corrected as more was heard` : ''
+      }</div>
     <div class="ar" dir="rtl" lang="ar">${st.words.map((w) =>
       w.state === 'waiting'
         ? `<span class="w waiting">${w.text}</span>`
@@ -611,10 +658,12 @@ function play(start, end) {
 function wordHTML(w, i) {
   const cls = w.verdict === 'ok' ? '' : w.verdict;
   const can = (w.start !== undefined);
-  const tip = w.detail ? ` &mdash; ${w.detail}` : '';
+  const tip = (w.detail ? ` &mdash; ${w.detail}` : '')
+    + (w.revised_from ? ` (was ${w.revised_from})` : '');
   return `<span class="w ${cls}" title="${w.ref || ''}${tip}"
     ${can ? `onclick="play(${w.start},${w.end})"` : ''}
-    >${w.text}${can && w.verdict !== 'ok' ? '<i class="pl">&#9654;</i>' : ''}</span>`;
+    >${w.text}${w.revised_from ? '<i class="rev">&#8635;</i>' : ''}${
+      can && w.verdict !== 'ok' ? '<i class="pl">&#9654;</i>' : ''}</span>`;
 }
 
 function draw(d) {
