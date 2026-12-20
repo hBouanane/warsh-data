@@ -1,0 +1,462 @@
+"""A page for reciting into, to see what the model heard.
+
+`predict.py` answers the same question from the command line, but checking a
+model against your own voice is a loop -- recite, look, recite again -- and a
+loop with a shell command in it does not get run often enough.
+
+Deliberately not a mushaf tracker. This answers one question: of the things
+it flagged, which are real? So it shows both readings side by side, strict
+and tolerant, and the gap between them is the answer. A flag that survives
+tolerance is worth your attention; one that does not is the model holding you
+to a professional reciter's tajweed when you were revising from memory.
+
+    python train/ui.py --model Haitam03/warsh-ctc-v1
+
+Then open http://127.0.0.1:8900. Nothing leaves the machine.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import json
+import sys
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Optional, Sequence
+from urllib.parse import parse_qs, urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from predict import (differences, load_model, read_audio, soften,  # noqa: E402
+                     transcribe)
+from train_ctc import per  # noqa: E402
+
+STATE: dict = {}
+
+
+def expected_for(ref: str):
+    """Phonemes and Arabic for a span, from the reference text."""
+    import quranic_phonemizer as qp
+
+    phonemizer = STATE.setdefault("phonemizer", qp.Phonemizer(riwayah="warsh"))
+    result = phonemizer.analyse(ref)
+    by_word = collections.defaultdict(list)
+    for sound in result.sounds:
+        by_word[sound.word_id.value].append(sound.token)
+    words = [{"text": w.text, "ref": w.ref,
+              "phonemes": " ".join(by_word[w.id.value])} for w in result.words]
+    return " ".join(w["phonemes"] for w in words), words
+
+
+def surah_list() -> list:
+    """Every surah with its opening words, so the picker needs no name table.
+
+    And its *own* verse count, which is not the familiar one: the phonemiser
+    numbers by a different Warsh tradition -- al-Baqarah is 285 verses to the
+    286 most mushafs print -- so a picker built on the usual numbers would
+    quietly hand back the wrong text.
+    """
+    import quranic_phonemizer as qp
+
+    phonemizer = STATE.setdefault("phonemizer", qp.Phonemizer(riwayah="warsh"))
+    cached = STATE.get("surahs")
+    if cached:
+        return cached
+
+    out = []
+    for n in range(1, 115):
+        lo, hi = 1, 300
+        try:
+            first = phonemizer.analyse(f"{n}:1")
+        except Exception:
+            continue
+        # Binary search the last verse rather than walking: 114 surahs by
+        # linear scan is over six thousand analyse calls.
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            try:
+                phonemizer.analyse(f"{n}:{mid}")
+                lo = mid
+            except Exception:
+                hi = mid - 1
+        opening = " ".join(w.text for w in first.words[:3])
+        out.append({"n": n, "verses": lo, "opening": opening})
+    STATE["surahs"] = out
+    return out
+
+
+def check(audio_path: Path, ref: str) -> dict:
+    wave = read_audio(audio_path)
+    heard = transcribe(STATE["model"], STATE["vocab"], STATE["extractor"],
+                       wave, STATE["device"])
+    out = {"heard": heard, "seconds": round(wave.size / 16000, 1)}
+    if not ref:
+        return out
+
+    try:
+        expected, words = expected_for(ref)
+    except Exception as exc:
+        out["error"] = f"could not read {ref!r}: {exc}"
+        return out
+
+    out["expected"] = expected
+    out["arabic"] = " ".join(w["text"] for w in words)
+    for name, want, got in (("strict", expected, heard),
+                            ("tolerant", soften(expected), soften(heard))):
+        out[name] = {"match": round(1.0 - per(want, got), 3),
+                     "flags": differences(want, got)}
+    return out
+
+
+ERRORS = [
+    ("none", "nothing wrong -- recited correctly"),
+    ("wrong-word", "said a different word"),
+    ("skipped-word", "left a word out"),
+    ("added-word", "said an extra word"),
+    ("wrong-vowel", "wrong harakah"),
+    ("wrong-madd", "held a madd too long or too short"),
+    ("jumped-ayah", "went to the wrong ayah"),
+    ("other", "something else -- see the note"),
+]
+
+
+def keep(blob: bytes, ref: str, error: str, note: str, out_dir: Path) -> dict:
+    """Save a recording and what was deliberately wrong with it.
+
+    This is the one thing none of the other tools can produce. Every metric
+    in this project so far measures transcription of *correct* recitation --
+    the corpus is fifteen professionals making no mistakes -- so nothing
+    says whether an error would be caught. A few dozen recordings with known
+    planted mistakes is the whole difference between guessing and knowing.
+
+    The audio and the annotation are written together, because an annotation
+    whose recording has been lost is worth nothing and the reverse is worse:
+    a recording nobody remembers the intention for looks like correct
+    recitation.
+    """
+    import datetime
+
+    out_dir = Path(out_dir)
+    (out_dir / "audio").mkdir(parents=True, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")[:-3]
+    name = f"{stamp}.webm"
+    (out_dir / "audio" / name).write_bytes(blob)
+
+    row = {"id": stamp, "audio": f"audio/{name}", "ref": ref,
+           "error": error, "note": note, "bytes": len(blob)}
+    index = out_dir / "index.jsonl"
+    with index.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    row["saved_to"] = str(index)
+    row["total"] = sum(1 for _ in index.open(encoding="utf-8"))
+    return row
+
+
+def _handler():
+    lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, body: bytes, ctype):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            url = urlparse(self.path)
+            if url.path == "/api/surahs":
+                self._send(200, json.dumps(surah_list(),
+                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+                return
+            if url.path == "/api/text":
+                ref = (parse_qs(url.query).get("ref") or [""])[0]
+                try:
+                    phonemes, words = expected_for(ref)
+                    body = {"arabic": " ".join(w["text"] for w in words),
+                            "words": len(words)}
+                except Exception as exc:
+                    body = {"error": str(exc)}
+                self._send(200, json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+                return
+            if urlparse(self.path).path in ("/", "/index.html"):
+                self._send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            else:
+                self._send(404, b"not found", "text/plain")
+
+        def do_POST(self):
+            url = urlparse(self.path)
+            if url.path == "/api/keep":
+                q = parse_qs(url.query)
+                one = lambda k: (q.get(k) or [""])[0]
+                length = int(self.headers.get("Content-Length") or 0)
+                blob = self.rfile.read(length)
+                if not blob:
+                    self._send(400, b'{"error":"no audio"}', "application/json")
+                    return
+                with lock:
+                    row = keep(blob, one("ref"), one("error"), one("note"),
+                               Path(STATE.get("errorset", "out/errorset")))
+                self._send(200, json.dumps(row, ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+                return
+            if url.path != "/api/check":
+                self._send(404, b"not found", "text/plain")
+                return
+            ref = (parse_qs(url.query).get("ref") or [""])[0]
+            length = int(self.headers.get("Content-Length") or 0)
+            blob = self.rfile.read(length)
+            if not blob:
+                self._send(400, b'{"error":"no audio"}', "application/json")
+                return
+
+            # One at a time: a second request mid-forward would share the
+            # model and the GPU, and the answer is wanted in seconds anyway.
+            with lock:
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / "clip.webm"
+                    path.write_bytes(blob)
+                    try:
+                        result = check(path, ref)
+                    except Exception as exc:
+                        result = {"error": f"{type(exc).__name__}: {exc}"}
+            self._send(200, json.dumps(result, ensure_ascii=False).encode("utf-8"),
+                       "application/json; charset=utf-8")
+
+    return Handler
+
+
+PAGE = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Warsh check</title>
+<style>
+ :root { color-scheme: light dark; --line: rgba(128,128,128,.3);
+         --dim: rgba(128,128,128,.95); --bad: #dc2626; --ok: #16a34a;
+         --warn: #d97706; }
+ * { box-sizing: border-box; }
+ body { font: 15px/1.6 system-ui, sans-serif; margin: 0 auto; max-width: 54rem;
+        padding: 1.5rem 1rem 5rem; }
+ h1 { font-size: 1.2rem; margin: 0 0 .2rem; }
+ .lede { color: var(--dim); margin: 0 0 1.2rem; font-size: .9rem; }
+ .bar { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap;
+        padding: .8rem; border: 1px solid var(--line); border-radius: 10px; }
+ input, button, select { font: inherit; padding: .4rem .7rem; border-radius: 7px;
+        border: 1px solid var(--line); background: transparent; color: inherit; }
+ button { cursor: pointer; }
+ button.go { background: #2563eb; border-color: #2563eb; color: #fff; }
+ button.rec { background: var(--bad); border-color: var(--bad); color: #fff; }
+ #ref { width: 11rem; font-family: ui-monospace, monospace; }
+ .hint { color: var(--dim); font-size: .8rem; }
+ .card { border: 1px solid var(--line); border-radius: 10px; padding: 1rem;
+         margin-top: 1rem; }
+ .ar { font-size: 1.6rem; line-height: 2.2; }
+ .row { display: flex; gap: .7rem; margin: .45rem 0; align-items: baseline; }
+ .row b { flex: 0 0 4.5rem; font-size: .72rem; text-transform: uppercase;
+          letter-spacing: .06em; color: var(--dim); font-weight: 600; }
+ .ph { font-family: ui-monospace, monospace; font-size: .86rem;
+       word-break: break-word; flex: 1; }
+ .verdicts { display: grid; grid-template-columns: 1fr 1fr; gap: .8rem;
+             margin-top: 1rem; }
+ @media (max-width: 40rem) { .verdicts { grid-template-columns: 1fr; } }
+ .v { border: 1px solid var(--line); border-radius: 9px; padding: .7rem .8rem; }
+ .v h3 { margin: 0 0 .1rem; font-size: .8rem; text-transform: uppercase;
+         letter-spacing: .06em; color: var(--dim); }
+ .score { font-size: 1.5rem; font-variant-numeric: tabular-nums; }
+ .v.clean { border-color: var(--ok); }
+ .v.clean .score { color: var(--ok); }
+ .v.flagged { border-color: var(--warn); }
+ .v.flagged .score { color: var(--warn); }
+ ul { margin: .5rem 0 0; padding-left: 1.1rem; font-size: .84rem; }
+ li { margin: .2rem 0; }
+ .note { margin-top: .9rem; padding: .6rem .8rem; border-radius: 8px;
+         background: rgba(22,163,74,.12); font-size: .88rem; }
+ .err { color: var(--bad); }
+ audio { width: 100%; margin-top: .6rem; height: 34px; }
+</style></head><body>
+<h1>Warsh check</h1>
+<p class="lede">Recite, and see what the model heard. Two verdicts: every rule,
+and letters only. A flag that survives the tolerant reading is worth your
+attention &mdash; one that does not is the model holding you to a professional
+reciter's tajweed.</p>
+
+<div class="bar">
+  <select id="surah" style="max-width:15rem"></select>
+  <label class="hint">ayah</label>
+  <input id="from" type="number" min="1" value="1" style="width:4.5rem">
+  <label class="hint">to</label>
+  <input id="to" type="number" min="1" value="4" style="width:4.5rem">
+  <input id="ref" style="width:9rem" title="the span, editable">
+  <button id="rec" class="rec">● record</button>
+  <input type="file" id="file" accept="audio/*" style="max-width:13rem">
+  <button id="go" class="go">check</button>
+  <span class="hint" id="status">ready</span>
+</div>
+
+<div class="bar" style="margin-top:.7rem">
+  <span class="hint">keep for the error set:</span>
+  <select id="err"></select>
+  <input id="note" placeholder="which word, what you did" style="flex:1;min-width:10rem">
+  <button id="keep">save</button>
+  <span class="hint" id="kept"></span>
+</div>
+<div id="out"></div>
+
+<script>
+const $ = (i) => document.getElementById(i);
+let media = null, chunks = [], blob = null, surahs = [];
+
+async function loadSurahs() {
+  surahs = await (await fetch('/api/surahs')).json();
+  $('surah').innerHTML = surahs.map((s) =>
+    `<option value="${s.n}">${s.n}. ${s.opening}</option>`).join('');
+  $('surah').value = 112;
+  syncRef();
+}
+function syncRef() {
+  const s = surahs.find((x) => x.n === +$('surah').value);
+  if (!s) return;
+  $('from').max = $('to').max = s.verses;
+  if (+$('from').value > s.verses) $('from').value = 1;
+  if (+$('to').value > s.verses) $('to').value = s.verses;
+  if (+$('to').value < +$('from').value) $('to').value = $('from').value;
+  $('ref').value = `${s.n}:${$('from').value}-${s.n}:${$('to').value}`;
+  preview();
+}
+async function preview() {
+  const r = await (await fetch('/api/text?ref=' +
+    encodeURIComponent($('ref').value))).json();
+  $('out').innerHTML = r.error
+    ? `<p class="err">${r.error}</p>`
+    : `<div class="card"><div class="hint">what you are about to recite
+         &mdash; ${r.words} words</div>
+       <div class="ar" dir="rtl" lang="ar">${r.arabic}</div></div>`;
+}
+for (const id of ['surah', 'from', 'to']) $(id).onchange = syncRef;
+$('ref').onchange = preview;
+loadSurahs();
+
+$('rec').onclick = async () => {
+  if (media && media.state === 'recording') {
+    media.stop(); $('rec').textContent = '● record'; $('status').textContent = 'stopped';
+    return;
+  }
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  media = new MediaRecorder(stream); chunks = [];
+  media.ondataavailable = (e) => chunks.push(e.data);
+  media.onstop = () => {
+    blob = new Blob(chunks, { type: media.mimeType });
+    stream.getTracks().forEach((t) => t.stop());
+    $('status').textContent = `recorded ${(blob.size/1024).toFixed(0)} KB`;
+  };
+  media.start(); $('rec').textContent = '■ stop'; $('status').textContent = 'recording…';
+};
+
+$('file').onchange = (e) => { blob = e.target.files[0]; $('status').textContent = blob.name; };
+
+const ERRORS = __ERRORS__;
+$('err').innerHTML = ERRORS.map(([v, t]) => `<option value="${v}">${t}</option>`).join('');
+$('keep').onclick = async () => {
+  if (!blob) { $('kept').textContent = 'record something first'; return; }
+  const p = new URLSearchParams({ ref: $('ref').value.trim(),
+    error: $('err').value, note: $('note').value });
+  const r = await (await fetch('/api/keep?' + p, { method: 'POST', body: blob })).json();
+  $('kept').textContent = r.error ? r.error : `saved — ${r.total} in the set`;
+  $('note').value = '';
+};
+
+$('go').onclick = async () => {
+  if (!blob) { $('status').textContent = 'record or choose a file first'; return; }
+  $('status').textContent = 'checking…'; $('go').disabled = true;
+  try {
+    const r = await fetch('/api/check?ref=' + encodeURIComponent($('ref').value.trim()),
+                          { method: 'POST', body: blob });
+    draw(await r.json());
+    $('status').textContent = 'done';
+  } catch (e) {
+    $('out').innerHTML = `<p class="err">${e}</p>`;
+    $('status').textContent = 'failed';
+  }
+  $('go').disabled = false;
+};
+
+function verdict(name, v) {
+  const clean = v.flags.length === 0;
+  return `<div class="v ${clean ? 'clean' : 'flagged'}">
+    <h3>${name}</h3>
+    <div class="score">${v.match.toFixed(3)}</div>
+    <div class="hint">${clean ? 'nothing flagged' : v.flags.length + ' flag(s)'}</div>
+    ${v.flags.length ? '<ul>' + v.flags.map((f) => `<li>${f}</li>`).join('') + '</ul>' : ''}
+  </div>`;
+}
+
+function draw(d) {
+  if (d.error) { $('out').innerHTML = `<p class="err">${d.error}</p>`; return; }
+  let html = '<div class="card">';
+  if (d.arabic) html += `<div class="ar" dir="rtl" lang="ar">${d.arabic}</div>`;
+  html += `<div class="row"><b>heard</b><span class="ph">${d.heard || '(nothing)'}</span></div>`;
+  if (d.expected) html += `<div class="row"><b>expected</b><span class="ph">${d.expected}</span></div>`;
+  html += `<div class="hint">${d.seconds}s</div>`;
+  if (d.strict) {
+    html += `<div class="verdicts">${verdict('every rule', d.strict)}
+             ${verdict('letters only', d.tolerant)}</div>`;
+    if (d.tolerant.flags.length < d.strict.flags.length) {
+      const n = d.strict.flags.length - d.tolerant.flags.length;
+      html += `<div class="note">${n} of the ${d.strict.flags.length} flags are
+        tajweed, not letters. The words were right.</div>`;
+    }
+  }
+  $('out').innerHTML = html + '</div>';
+}
+</script></body></html>
+"""
+
+
+PAGE = PAGE.replace("__ERRORS__", json.dumps(ERRORS))
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", default="Haitam03/warsh-ctc-v1")
+    parser.add_argument("--port", type=int, default=8900)
+    parser.add_argument("--device", default=None)
+    parser.add_argument("--errorset", default="out/errorset",
+                        help="where kept recordings and their annotations go")
+    args = parser.parse_args(argv)
+
+    import torch
+
+    print(f"loading {args.model} ...", flush=True)
+    model, vocab, extractor = load_model(args.model)
+    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    model.to(device)
+    STATE.update(model=model, vocab=vocab, extractor=extractor, device=device,
+                 errorset=args.errorset)
+    print(f"{len(vocab)} symbols, device {device}")
+    print("")
+    print(f"  http://127.0.0.1:{args.port}")
+    print("")
+    print("Nothing leaves this machine. Ctrl-C to stop.")
+
+    print(f"error set: {args.errorset}")
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), _handler())
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopped.")
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -76,17 +76,44 @@ def load_model(source: str):
 
 
 def read_audio(path: Path) -> np.ndarray:
-    """Mono 16 kHz float32, whatever came in."""
+    """Mono 16 kHz float32, whatever came in.
+
+    soundfile covers WAV, FLAC and OGG and stops there. A browser's
+    MediaRecorder hands back WebM, a phone hands back m4a, and neither
+    opens -- so anything soundfile refuses goes through ffmpeg, which also
+    does the resampling and the downmix in the same pass.
+    """
     import soundfile as sf
 
-    wave, rate = sf.read(str(path), dtype="float32", always_2d=True)
-    wave = wave.mean(axis=1)
+    try:
+        wave, rate = sf.read(str(path), dtype="float32", always_2d=True)
+        wave = wave.mean(axis=1)
+    except Exception:
+        return _decode_with_ffmpeg(path)
+
     if rate != SAMPLE_RATE:
-        duration = wave.size / rate
-        target = int(duration * SAMPLE_RATE)
+        target = int(wave.size / rate * SAMPLE_RATE)
         wave = np.interp(np.linspace(0, wave.size - 1, target),
                          np.arange(wave.size), wave).astype(np.float32)
-    return wave
+    return wave.astype(np.float32)
+
+
+def _decode_with_ffmpeg(path: Path) -> np.ndarray:
+    import shutil
+    import subprocess
+
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError(
+            f"cannot read {path.name}: soundfile does not know the format and "
+            f"ffmpeg is not installed. Install ffmpeg, or record as WAV.")
+    out = subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-nostdin", "-i", str(path),
+         "-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "1", "pipe:1"],
+        capture_output=True, timeout=120)
+    if out.returncode != 0 or not out.stdout:
+        detail = (out.stderr or b"").decode("utf-8", "replace")[:200]
+        raise RuntimeError(f"ffmpeg could not decode {path.name}: {detail}")
+    return np.frombuffer(out.stdout, dtype="<i2").astype(np.float32) / 32767.0
 
 
 def transcribe(model, vocab: Vocab, extractor, wave: np.ndarray,

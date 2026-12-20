@@ -559,8 +559,25 @@ def cmd_review(args: argparse.Namespace) -> int:
         return 1
 
     all_rows = rows
-    rows = review.by_reciter(rows, args.reciter)
-    scope = args.reciter or "all reciters"
+    all_rows = rows
+    if args.per_reciter:
+        # A few from every voice rather than many from one. The longest
+        # segments in the corpus are all the slowest reciter's, so a single
+        # ranked list answers nothing about the other fourteen.
+        picked = []
+        for slug in review.reciters(rows):
+            theirs = review.by_reciter(rows, slug)
+            if args.min_seconds or args.max_seconds is not None:
+                theirs = review.within(theirs, args.min_seconds,
+                                       args.max_seconds)
+            picked += review.pick(theirs, "duration", args.per_reciter,
+                                  largest=True)
+        rows = picked
+        scope = f"{args.per_reciter} longest from each of "
+        scope += f"{len(review.reciters(all_rows))} reciters"
+    else:
+        rows = review.by_reciter(rows, args.reciter)
+        scope = args.reciter or "all reciters"
     if args.min_seconds or args.max_seconds is not None:
         before = len(rows)
         rows = review.within(rows, args.min_seconds, args.max_seconds)
@@ -578,7 +595,17 @@ def cmd_review(args: argparse.Namespace) -> int:
         print(f"Unknown section(s): {', '.join(unknown)}", file=sys.stderr)
         return 1
 
-    available = {
+    if args.per_reciter:
+        sections = [(f"Longest under {args.max_seconds or 30:.0f}s, per reciter",
+                     "where a missed waqf would show: if you hear a stop "
+                     "inside one of these, the segmenter passed over it",
+                     sorted(rows, key=lambda r: (r.get("reciter_slug") or "",
+                                                 -(r.get("duration_seconds") or 0))))]
+        wanted_sections = []
+        available = {}
+    else:
+        sections = None
+    available = available if args.per_reciter else {
         "long": ("Longest segments",
                  "the segmenter missed every stop inside these; past 30 s "
                  "nothing was transcribed or labelled at all",
@@ -596,8 +623,9 @@ def cmd_review(args: argparse.Namespace) -> int:
                     "almost always a clip past the 30 s window",
                     lambda: review.unlabelled(rows, args.count)),
     }
-    sections = [(h, why, build()) for name in wanted_sections
-                for h, why, build in [available[name]]]
+    if sections is None:
+        sections = [(h, why, build()) for name in wanted_sections
+                    for h, why, build in [available[name]]]
 
     wanted = {r["segment_id"]: r for _, _, chosen in sections for r in chosen}
     if not wanted:
@@ -950,6 +978,29 @@ def cmd_pull_dataset(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_judge(args: argparse.Namespace) -> int:
+    """Go through clips answering one yes/no question, saved as you go."""
+    from .explore_server import _ClipSource
+    from .judge import serve
+
+    path = Path(args.manifest)
+    if not path.exists():
+        print(f"No clips in {path}", file=sys.stderr)
+        return 1
+    clips = [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines()
+             if l.strip()]
+    if args.limit:
+        clips = clips[: args.limit]
+
+    local = Path(args.local) if args.local else (
+        Path("corpus") if Path("corpus").is_dir() else None)
+    source = _ClipSource(args.repo, local)
+    serve(clips, args.question, Path(args.output),
+          lambda src, seg: source.get(src, seg), port=args.port,
+          workers=args.workers, disk=Path(args.cache))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="warsh-data", description=__doc__)
     parser.add_argument("--version", action="version", version=__version__)
@@ -1042,6 +1093,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--manifest", default="full.jsonl",
                    help="manifest to choose from (default: full.jsonl)")
     p.add_argument("--reciter", help="only this reciter, evaluated on their own")
+    p.add_argument("--per-reciter", type=int, metavar="N",
+                   help="take the N longest from every reciter instead; the "
+                        "corpus-wide ranking is all one voice")
     p.add_argument("--list-reciters", action="store_true",
                    help="print the reciters in the manifest and exit")
     p.add_argument("--sections", help="comma-separated: long,short,worst,nolabel "
@@ -1122,6 +1176,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("repo")
     p.add_argument("-o", "--output", default="out/dataset")
     p.set_defaults(func=cmd_pull_dataset)
+
+    p = sub.add_parser("judge", help="answer one yes/no question per clip")
+    p.add_argument("manifest", help="jsonl of clips to go through")
+    p.add_argument("--question", default="Is this clip correct?")
+    p.add_argument("--repo", default="Haitam03/warsh-v3")
+    p.add_argument("--local", metavar="ROOT",
+                   help="pulled shards (default: ./corpus when it exists)")
+    p.add_argument("-o", "--output", default="out/verdicts.jsonl")
+    p.add_argument("--port", type=int, default=8810)
+    p.add_argument("--workers", type=int, default=6,
+                   help="parallel background fetches")
+    p.add_argument("--cache", default="out/clipcache",
+                   help="where fetched clips are kept, so a restart is free")
+    p.add_argument("--limit", type=int, default=0)
+    p.set_defaults(func=cmd_judge)
 
     p = sub.add_parser("quality", help="per-reciter label fit and waqf fit")
     p.add_argument("manifest", nargs="?", default="full.jsonl",
