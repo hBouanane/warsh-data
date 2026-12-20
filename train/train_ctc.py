@@ -54,6 +54,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tracking import Tracker  # noqa: E402
 
 SAMPLE_RATE = 16000
+MAX_GAP = 3.0
+"""Longest real gap a joined clip may contain, in seconds.
+
+Measured over 127,314 adjacent pairs: the median gap is 0.74 s and 99.8% are
+under three seconds, but the tail runs to 96 -- holes in Al-Hussary's radio
+tapes, where the segmenter found no speech because there was none. Cutting a
+span across one of those would hand the model a minute of audio no label
+accounts for.
+
+At three seconds, 118,668 of 118,964 joins are cut from the recording whole
+and 296 fall back, 235 of them Hussary's. Two seconds would cost 3,394 joins
+for nothing -- a two-second pause is a long breath -- and five would admit the
+holes.
+"""
+
 GAP_SPLICE = 0.005
 """Fade at each side of a spliced-in pause, in seconds.
 
@@ -173,19 +188,42 @@ def read_examples(path: Path, max_seconds: float = 30.0) -> List[Clip]:
 
 
 class ClipStore:
-    """Audio for an example, from a local pull or from the hub.
+    """Audio for an example: a span of the source recording where one exists,
+    and the stored segment clips otherwise.
 
-    Shards are cached, because clips of one recording arrive together once the
-    sampler is length-sorted, and a shard is tens of megabytes.
+    Cutting from the source is the better of the two and not only on storage.
+    A joined example used to be assembled from the stored pieces with an
+    invented pause between them -- three splices and a silence nobody
+    recited. The span holds the pause the reciter actually took, breath and
+    all, and has no splice in it at all. Verified sample-identical to the
+    stored clip for the same segment, correlation 1.0000.
+
+    ``sources`` is a directory of 16 kHz flac, one per recording, laid out as
+    ``<reciter>/<name>.flac``. Flac rather than the published mp3 because a
+    span has to be seeked to: twelve seconds out of an mp3 costs 190 ms and
+    rises with the position in the file, where flac costs 5 ms whatever the
+    position. A GPU spends 60-250 ms on a clip, so one is free and the other
+    is not.
+
+    Shards are still cached for the fallback, because clips of one recording
+    arrive together once the sampler is length-sorted.
     """
 
     def __init__(self, repo_id: str, local_root: Optional[Path] = None,
-                 max_cached: int = 6) -> None:
+                 max_cached: int = 6, sources: Optional[Path] = None,
+                 spans: Optional[Dict[str, tuple]] = None,
+                 gaps: Optional[Dict[str, Sequence[float]]] = None,
+                 max_gap: float = MAX_GAP) -> None:
         self.repo_id = repo_id
         self.local_root = Path(local_root) if local_root else None
         self.max_cached = max_cached
+        self.sources = Path(sources) if sources else None
+        self.spans = spans or {}
+        self.gaps = gaps or {}
+        self.max_gap = max_gap
         self._cache: Dict[str, Dict[str, bytes]] = {}
         self._order: List[str] = []
+        self._complained: set = set()
         self._fs = None
 
     @property
@@ -224,15 +262,58 @@ class ClipStore:
             self._cache.pop(self._order.pop(0), None)
         return clips
 
-    def waveform(self, clip: Clip) -> Optional[np.ndarray]:
-        """One array for the clip, concatenating its parts in order.
+    def _source(self, source_id: str) -> Optional[Path]:
+        if not self.sources:
+            return None
+        slug, name = source_id.split("/")[-2:]
+        path = self.sources / slug / f"{name}.flac"
+        return path if path.exists() else None
 
-        A joined example is several consecutive segments; they are stitched
-        back together here rather than stored twice.
+    def _span(self, path: Path, start_ms: int, end_ms: int) -> np.ndarray:
+        import soundfile as sf
+
+        wave, _ = sf.read(path, dtype="float32",
+                          start=int(start_ms / 1000 * SAMPLE_RATE),
+                          frames=int((end_ms - start_ms) / 1000 * SAMPLE_RATE))
+        return np.asarray(wave).reshape(-1)
+
+    def from_source(self, clip: Clip) -> Optional[np.ndarray]:
+        """The clip as one span of its recording, or None if that cannot be.
+
+        Returns None rather than guessing when the recording is not here, a
+        segment has no recorded position, or the gap between two parts is too
+        long to be a pause -- over three seconds, which is a hole in the tape
+        rather than a breath, the worst of them 96 seconds. Those fall back to
+        the stored clips, where only the silence is invented.
         """
+        path = self._source(clip.source_id)
+        if path is None:
+            return None
+        try:
+            parts = [self.spans[sid] for sid in clip.segment_ids]
+        except KeyError:
+            return None
+        holes = [(parts[i + 1][0] - parts[i][1]) / 1000
+                 for i in range(len(parts) - 1)]
+        if holes and max(holes) > self.max_gap:
+            return None
+        try:
+            return self._span(path, parts[0][0], parts[-1][1])
+        except Exception as exc:                       # a truncated file, say
+            if source_id not in self._complained:
+                print(f"  ({path.name}: {exc}; using the stored clips)")
+                self._complained.add(source_id)
+            return None
+
+    def waveform(self, clip: Clip) -> Optional[np.ndarray]:
+        """One array for the clip: a span of the recording where possible."""
         import io
 
         import soundfile as sf
+
+        whole = self.from_source(clip)
+        if whole is not None and whole.size:
+            return whole
 
         shard = self._shard(clip.source_id)
         parts = []
@@ -244,7 +325,7 @@ class ClipStore:
             parts.append(np.asarray(wave).reshape(-1))
         if len(parts) == 1:
             return parts[0]
-        return _stitch(parts, clip, self.rng)
+        return _stitch(parts, clip, self.rng, self.gaps)
 
 
 def _stitch(parts: Sequence[np.ndarray], clip: Clip, rng,
@@ -1043,6 +1124,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         help="directory holding train/val/test.jsonl and vocab.json")
     parser.add_argument("--repo", default="Haitam03/warsh-v3")
     parser.add_argument("--local", help="pulled shards, to avoid the network")
+    parser.add_argument("--sources", metavar="DIR",
+                        help="source recordings as 16 kHz flac, laid out as "
+                             "<reciter>/<name>.flac. A joined clip is then cut "
+                             "from the recording as one span, with the pause "
+                             "the reciter took, instead of being assembled "
+                             "from the stored pieces")
+    parser.add_argument("--spans", metavar="PATH", default="out/spans.jsonl",
+                        help="where each segment sits in its recording "
+                             "(default: out/spans.jsonl); needed with --sources")
+    parser.add_argument("--gaps", metavar="PATH", default="out/gaps.json",
+                        help="measured pause lengths per reciter, for the "
+                             "joins that cannot be cut from the recording")
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--out", default="out/model")
     parser.add_argument("--epochs", type=int, default=5)
@@ -1125,7 +1218,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"val  : {len(val_clips)} clips "
           f"({sum(c.seconds for c in val_clips)/3600:.1f} h)")
 
-    store = ClipStore(args.repo, Path(args.local) if args.local else None)
+    spans, gaps = {}, {}
+    if args.sources:
+        for line in Path(args.spans).read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                row = json.loads(line)
+                spans[row["segment_id"]] = (row["start_ms"], row["end_ms"])
+        if Path(args.gaps).exists():
+            gaps = json.loads(Path(args.gaps).read_text(encoding="utf-8"))
+        print(f"{len(spans):,} segment positions, "
+              f"pauses measured for {len(gaps)} reciters")
+    store = ClipStore(args.repo, Path(args.local) if args.local else None,
+                      sources=Path(args.sources) if args.sources else None,
+                      spans=spans, gaps=gaps)
     processor = AutoFeatureExtractor.from_pretrained(args.model)
 
     train_set = CorpusDataset(train_clips, store, vocab,

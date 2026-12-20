@@ -642,3 +642,50 @@ def test_the_pause_length_comes_from_that_reciters_own_pauses():
             for s in range(20)]
     assert max(quick) < min(slow)
     assert all((n - 32000) / train_ctc.SAMPLE_RATE <= 0.26 for n in quick)
+
+
+def test_a_join_is_cut_from_the_recording_as_one_span(tmp_path):
+    """The pause in the middle is then the one the reciter took, breath and
+    all, instead of a silence invented at load time."""
+    import numpy as np
+    import soundfile as sf
+
+    seconds = 12
+    tone = (np.sin(2 * np.pi * 220 * np.arange(seconds * 16000) / 16000)
+            * 0.4).astype(np.float32)
+    (tmp_path / "someone").mkdir()
+    sf.write(tmp_path / "someone" / "001.flac", tone, 16000)
+
+    clip = train_ctc.Clip("a+b", ["a", "b"], "someone/001", "someone", 8.0, "x")
+    store = train_ctc.ClipStore(
+        "repo", sources=tmp_path,
+        spans={"a": (1000, 4000), "b": (5000, 9000)})
+    got = store.from_source(clip)
+    # 1.0 s to 9.0 s of the recording: both parts and the real gap between.
+    assert got is not None
+    assert abs(got.size / 16000 - 8.0) < 0.01
+
+
+def test_a_hole_in_the_tape_is_not_treated_as_a_pause(tmp_path):
+    """Adjacent segments are 0.74 s apart in the median and 96 s apart at the
+    worst -- holes in Al-Hussary's radio tapes. Cutting across one would hand
+    the model a minute of audio no label accounts for."""
+    import numpy as np
+    import soundfile as sf
+
+    (tmp_path / "someone").mkdir()
+    sf.write(tmp_path / "someone" / "001.flac",
+             np.zeros(120 * 16000, dtype=np.float32), 16000)
+
+    clip = train_ctc.Clip("a+b", ["a", "b"], "someone/001", "someone", 8.0, "x")
+    store = train_ctc.ClipStore(
+        "repo", sources=tmp_path,
+        spans={"a": (1000, 4000), "b": (70000, 74000)})
+    assert store.from_source(clip) is None
+
+
+def test_a_recording_that_is_not_there_falls_back(tmp_path):
+    clip = train_ctc.Clip("a", ["a"], "someone/001", "someone", 4.0, "x")
+    store = train_ctc.ClipStore("repo", sources=tmp_path,
+                                spans={"a": (0, 4000)})
+    assert store.from_source(clip) is None

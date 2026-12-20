@@ -121,6 +121,25 @@ def transcribe(model, vocab: Vocab, extractor, wave: np.ndarray,
     return transcribe_timed(model, vocab, extractor, wave, device)[0]
 
 
+def _logits(model, features, device: str):
+    """The winning token per frame, on one device."""
+    import torch
+
+    moved = {k: v.to(device) for k, v in features.items()}
+    with torch.no_grad():
+        logits = model(**moved).logits
+    ids = logits.argmax(-1)[0].cpu().tolist()
+    if device != "cpu":
+        # Torch keeps the peak reserved after a long clip, so a server left
+        # running accumulates its worst case and then refuses the next one:
+        # measured on the 4 GB card, the checker was holding 3.9 GB of it
+        # while idle. Releasing costs a reallocation on the next clip and
+        # saves the out-of-memory that follows.
+        del logits, moved
+        torch.cuda.empty_cache()
+    return ids
+
+
 def transcribe_timed(model, vocab: Vocab, extractor, wave: np.ndarray,
                      device: str = "cpu"):
     """``(text, times)`` where times[i] is when phoneme i was heard, in seconds.
@@ -133,15 +152,33 @@ def transcribe_timed(model, vocab: Vocab, extractor, wave: np.ndarray,
     stacks features and then strides, and the product of those is easy to get
     wrong by a factor of two. Dividing the clip's own length by the number of
     frames cannot be wrong.
+
+    Falls back to the processor when the card has no room. The encoder is
+    bidirectional, so attention over a clip costs its length squared: measured
+    on a 4 GB Quadro T2000 the peak is 4.16 GB for twenty seconds, which does
+    not fit on that card at all, and anything else holding video memory brings
+    the limit lower. A checker that returns nothing is worse than one that
+    takes a few seconds longer, so an out-of-memory error moves the clip to
+    the processor rather than failing.
     """
     import torch
 
     features = extractor([wave], sampling_rate=SAMPLE_RATE,
                          return_tensors="pt")
-    features = {k: v.to(device) for k, v in features.items()}
-    with torch.no_grad():
-        logits = model(**features).logits
-    ids = logits.argmax(-1)[0].cpu().tolist()
+    try:
+        ids = _logits(model, features, device)
+    except torch.cuda.OutOfMemoryError:
+        seconds = wave.size / SAMPLE_RATE
+        print(f"  (no room on the {device} for {seconds:.0f}s; using the cpu)")
+        torch.cuda.empty_cache()
+        model.to("cpu")
+        try:
+            ids = _logits(model, features, "cpu")
+        finally:
+            try:
+                model.to(device)
+            except Exception:
+                pass
 
     seconds_per_frame = (wave.size / SAMPLE_RATE) / max(len(ids), 1)
     tokens, times, previous = [], [], 0
