@@ -69,10 +69,26 @@ class Example:
     #: means the end; these are the clips that teach it otherwise, and keeping
     #: the positions makes that checkable rather than assumed.
     inner_pauses: List[float] = field(default_factory=list)
+    #: Seconds of the clip to keep, for an example cut off mid-phrase. The
+    #: corpus ends every clip at a waqf, so the model otherwise never hears
+    #: audio that stops anywhere else -- which is what every streaming window
+    #: is, and measurably where it is weakest: PER 0.033 whole against 0.063
+    #: cut. None means the whole clip.
+    cut_seconds: Optional[float] = None
+    #: Silence to leave after the cut. With it the clip is a person stopping,
+    #: and stopping with the ending still pronounced, which is incorrect
+    #: reading and the one mistake the corpus holds no other example of --
+    #: every stop in it is a professional's, correctly in the pausal form.
+    #: Without it the clip is a window that ran out and no stop was made.
+    tail_seconds: float = 0.0
 
     @property
     def joined(self) -> bool:
         return len(self.segment_ids) > 1
+
+    @property
+    def cut(self) -> bool:
+        return self.cut_seconds is not None
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False)

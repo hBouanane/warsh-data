@@ -164,6 +164,10 @@ class Clip:
     reciter_slug: str
     seconds: float
     phonemes: str
+    #: Set on an example cut off mid-phrase: how much of it to keep, and how
+    #: much silence to leave after. See Example.cut_seconds.
+    cut_seconds: Optional[float] = None
+    tail_seconds: float = 0.0
 
 
 def read_examples(path: Path, max_seconds: float = 30.0) -> List[Clip]:
@@ -182,6 +186,8 @@ def read_examples(path: Path, max_seconds: float = 30.0) -> List[Clip]:
                 source_id=row["source_id"],
                 reciter_slug=row.get("reciter_slug", "?"),
                 seconds=row.get("seconds", 0.0),
+                cut_seconds=row.get("cut_seconds"),
+                tail_seconds=row.get("tail_seconds", 0.0),
                 phonemes=row["phonemes"],
             ))
     return out
@@ -313,7 +319,7 @@ class ClipStore:
 
         whole = self.from_source(clip)
         if whole is not None and whole.size:
-            return whole
+            return self._cut(clip, whole)
 
         shard = self._shard(clip.source_id)
         parts = []
@@ -324,8 +330,38 @@ class ClipStore:
             wave, _ = sf.read(io.BytesIO(data), dtype="float32")
             parts.append(np.asarray(wave).reshape(-1))
         if len(parts) == 1:
-            return parts[0]
-        return _stitch(parts, clip, self.rng, self.gaps)
+            return self._cut(clip, parts[0])
+        return self._cut(clip, _stitch(parts, clip, self.rng, self.gaps))
+
+    def _cut(self, clip: Clip, wave: np.ndarray) -> np.ndarray:
+        """Stop the clip mid-phrase, where the example says to.
+
+        The cut point was chosen at build time by forced alignment and lands
+        at the end of a word, never where ikhfa, iqlab or idgham reaches into
+        the word being removed. Here it is only applied.
+
+        Faded over 5 ms: a cut leaves the waveform mid-cycle at a tenth of
+        full scale, and a click at the end of every such clip is the cheapest
+        cue in the data -- the model would learn the edit rather than the
+        speech.
+        """
+        if clip.cut_seconds is None:
+            return wave
+        keep = min(wave.size, int(clip.cut_seconds * SAMPLE_RATE))
+        if keep <= 0:
+            return wave
+        out = wave[:keep].copy()
+        taper = min(int(GAP_SPLICE * SAMPLE_RATE), out.size)
+        if taper > 1:
+            ramp = 0.5 * (1 + np.cos(np.linspace(0, np.pi, taper)))
+            out[-taper:] = (out[-taper:] * ramp).astype(out.dtype)
+        if clip.tail_seconds > 0:
+            from warshdata.augment import SILENCE_FLOOR
+
+            width = int(clip.tail_seconds * SAMPLE_RATE)
+            hush = self.rng.standard_normal(width).astype(np.float32)
+            out = np.concatenate([out, hush * SILENCE_FLOOR])
+        return out
 
 
 def _stitch(parts: Sequence[np.ndarray], clip: Clip, rng,
@@ -1215,6 +1251,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     train_clips = read_examples(data / "train.jsonl", args.max_seconds)
     val_clips = read_examples(data / "val.jsonl", args.max_seconds)
+
+    # Clips that stop mid-phrase, built separately because choosing where to
+    # cut each one needs a forced alignment pass. Training only: they teach
+    # the model that audio can end anywhere, and measuring on them would mean
+    # scoring against a held-out set that has no such clips in it.
+    cuts = data / "cuts.jsonl"
+    if cuts.exists():
+        extra = read_examples(cuts, args.max_seconds)
+        stopped = sum(1 for c in extra if c.tail_seconds > 0)
+        train_clips += extra
+        print(f"cuts : {len(extra)} clips that stop mid-phrase "
+              f"({stopped} of them on a sounded ending, with the stop token)")
+
     if args.limit:
         train_clips = train_clips[: args.limit]
         val_clips = val_clips[: max(32, args.limit // 10)]

@@ -128,6 +128,17 @@ if [ ! -d "$WORK/flac" ] || [ -z "$(ls -A "$WORK/flac" 2>/dev/null)" ]; then
   echo "converted $(find "$WORK/flac" -name '*.flac' | wc -l) recordings"
 fi
 
+# Clips that stop mid-phrase, built once. Choosing where to cut each one
+# needs a forward pass of the encoder, so this is GPU work and it is the
+# reason it belongs here rather than on a laptop: a 4 GB card does about one
+# clip a second, which is eight hours for twenty thousand. This machine also
+# has every recording, where a laptop may hold a subset and would silently
+# give cuts from some reciters and not others.
+if [ ! -f "$WORK/dataset/cuts.jsonl" ]; then
+  WARSH_FLAC="$WORK/flac" python train/build_cuts.py "${CUTS:-20000}" cuda \
+    || echo "cut building failed; training will run without them"
+fi
+
 # --resume is unconditional. On the first boot there is nothing to resume from
 # and it starts fresh; on every boot after a preemption it continues.
 python train/train_ctc.py \

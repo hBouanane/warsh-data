@@ -689,3 +689,32 @@ def test_a_recording_that_is_not_there_falls_back(tmp_path):
     store = train_ctc.ClipStore("repo", sources=tmp_path,
                                 spans={"a": (0, 4000)})
     assert store.from_source(clip) is None
+
+
+def test_a_cut_clip_is_shortened_and_may_end_in_silence(tmp_path):
+    """Two different events from the same audio: with silence after it the
+    clip is a person stopping -- and stopping on a sounded ending, which is
+    the learner's mistake the corpus holds no other example of. Without, it is
+    a window that ran out."""
+    import numpy as np
+    import soundfile as sf
+
+    tone = (np.sin(2 * np.pi * 220 * np.arange(10 * 16000) / 16000)
+            * 0.4).astype(np.float32)
+    (tmp_path / "someone").mkdir()
+    sf.write(tmp_path / "someone" / "001.flac", tone, 16000)
+    store = train_ctc.ClipStore("repo", sources=tmp_path,
+                                spans={"a": (0, 10000)})
+
+    ran_out = train_ctc.Clip("a__cut", ["a"], "someone/001", "someone", 4.0,
+                             "x y", cut_seconds=4.0)
+    stopped = train_ctc.Clip("a__cut", ["a"], "someone/001", "someone", 4.5,
+                             "x y |", cut_seconds=4.0, tail_seconds=0.5)
+
+    short = store.waveform(ran_out)
+    assert abs(short.size / 16000 - 4.0) < 0.01
+    assert float(np.abs(short[-1600:]).max()) > 0.1     # ends on speech
+
+    long = store.waveform(stopped)
+    assert abs(long.size / 16000 - 4.5) < 0.01
+    assert float(np.abs(long[-1600:]).max()) < 0.01     # ends in silence
