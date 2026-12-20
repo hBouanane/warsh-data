@@ -82,8 +82,9 @@ is entirely in the audio we keep.
 """
 
 
-_PLAIN = {"rˤ": "r", "rˤrˤ": "rr", "lˤ": "l", "lˤlˤ": "ll"}
-"""Heaviness folded away before comparing.
+_PLAIN = {"rˤ": "r", "rˤrˤ": "rr", "lˤ": "l", "lˤlˤ": "ll",
+          "ñ": "n", "ŋ": "n", "m̃": "m", "w̃": "w", "j̃": "j"}
+"""Heaviness and nasal place folded away before comparing.
 
 Tafkheem and tarqeeq decide whether a raa or a laam is said heavy or light,
 and they are properties of the letter and its own vowel -- the whole of it is
@@ -143,13 +144,17 @@ def _keeps_its_letters(riwayah: str, ref: str,
     into ``m``. The count is unchanged and the boundary is still spoken into
     the word being removed, so the final consonant's identity is checked too.
 
-    Only the last consonant, deliberately, and for two reasons. A word can
-    borrow at its *start* without that affecting its end -- ``rabbihim`` is
-    ``rˤrˤ ...`` in context and ``rˤ ...`` alone, having taken the previous
-    word's n into its gemination. And a word beginning with a prosthetic
-    hamza loses it when joined to what came before: ``allah`` is ``lˤlˤ aˤ: h
-    i`` in context against ``ʔ a lˤlˤ aˤ: h`` alone. Counting consonants made
-    both look like loss, and refused a fifth of all word ends for it.
+    How many consonants, not which ones. Comparing identities refused a word
+    ending in taa marbuta -- ``as-salata`` is ``... t a`` read on and ``... h``
+    stopped on, the same letter said two ways, and the pausal rule looked like
+    a missing one. The identity question is already answered by ANTICIPATES,
+    which names the rules that reach into the next word; what is left for this
+    check is whether a letter is simply gone.
+
+    A leading prosthetic hamza is discounted. It falls silent when the word is
+    joined to what came before -- ``allah`` is ``lˤlˤ aˤ: h i`` in context
+    against ``ʔ a lˤlˤ aˤ: h`` alone -- and counting it refused a fifth of all
+    word ends.
 
     Written against the orthography first, and that failed: this text writes
     an assimilating tanween as a single inverted damma (U+0657) rather than
@@ -162,7 +167,9 @@ def _keeps_its_letters(riwayah: str, ref: str,
     got = [_PLAIN.get(t, t) for t in in_context if t not in IGNORED]
     if not want or not got:
         return False
-    return got[-1] == want[-1]
+    if want[0] == "ʔ" and got[0] != "ʔ":
+        want = want[1:]
+    return len(got) >= len(want)
 
 MARGIN = -0.10
 """Where to cut, relative to the next sound's aligned start, in seconds.
@@ -448,6 +455,45 @@ def word_boundaries(span_ref: str, riwayah: str = "warsh"):
         elif not ref or not _keeps_its_letters(riwayah, ref, here):
             fused.add(end)
     return ends, fused
+
+
+def explain(span_ref: str, riwayah: str = "warsh") -> List[dict]:
+    """Every word of a span with the verdict on cutting after it, and why.
+
+    The same decision word_boundaries makes, with its reason attached, so it
+    can be read rather than trusted.
+    """
+    result = _phonemizer(riwayah).analyse(span_ref)
+    sounds = result.phonemes()
+    first, last, order = {}, {}, []
+    for i, sound in enumerate(result.sounds):
+        if sound.word_id not in last:
+            first[sound.word_id] = i
+            order.append(sound.word_id)
+        last[sound.word_id] = i
+
+    named = {}
+    for occurrence in result.rule_occurrences:
+        if occurrence.rule_id.value in ANTICIPATES:
+            for sound_id in occurrence.sound_ids:
+                named[sound_id.value] = occurrence.rule_id.value
+
+    out = []
+    for where, word_id in enumerate(order):
+        end = last[word_id]
+        here = list(sounds[first[word_id]: end + 1])
+        ref = result.words[where].ref if where < len(result.words) else None
+        alone = list(_alone(riwayah, ref)) if ref else []
+        if end in named:
+            verdict, why = False, named[end].replace("_", " ")
+        elif not ref or not _keeps_its_letters(riwayah, ref, here):
+            verdict, why = False, "lost its final letter"
+        else:
+            verdict, why = True, ""
+        out.append({"word": result.words[where].text if where < len(result.words) else "",
+                    "ref": ref, "token": end, "here": here, "alone": alone,
+                    "cut": verdict, "why": why})
+    return out
 
 
 def word_ends(span_ref: str, riwayah: str = "warsh") -> List[int]:

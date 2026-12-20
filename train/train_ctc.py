@@ -968,6 +968,11 @@ def wants_checkpointing(choice: Optional[bool], device: str,
     if total_gb is None:
         import torch
 
+        # CUDA_VISIBLE_DEVICES="" leaves is_available() true with no device
+        # behind it, so asking for device 0 raises rather than returning
+        # nothing -- which is how a cpu smoke test died here.
+        if not torch.cuda.device_count():
+            return False
         total_gb = torch.cuda.get_device_properties(0).total_memory / 2**30
     return total_gb < CHECKPOINT_BELOW_GB
 
@@ -1252,7 +1257,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     train_loader, train_sampler = loader(train_set, train_clips, True)
     val_loader, _ = loader(val_set, val_clips, False)
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = ("cuda" if torch.cuda.is_available() and torch.cuda.device_count()
+              else "cpu")
     checkpointing = wants_checkpointing(args.grad_checkpointing, device)
     model = build_model(vocab, args.model, args.early_head_layer,
                         checkpointing,

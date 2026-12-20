@@ -95,3 +95,34 @@ def test_heaviness_and_a_silent_prosthetic_hamza_are_not_losses():
     assert O._keeps_its_letters("warsh", "1:1:1", "l ħ a m d u".split())
     # rabbi: heavy raa in context, and the comparison folds heaviness away.
     assert O._keeps_its_letters("warsh", "1:1:3", "r a bb i".split())
+
+
+def test_a_taa_marbuta_is_not_a_missing_letter():
+    """`as-salata` is `... t a` read on and `... h` stopped on -- the same
+    letter said two ways. Comparing which consonant came last made the pausal
+    rule itself look like loss, and refused the word six times across eight
+    clips before anyone noticed."""
+    salata = next((r for r in O.explain("2:3:1-2:3:12")
+                   if r["alone"][-1:] == ["h"] and r["here"][-2:-1] == ["t"]),
+                  None)
+    assert salata is not None, "2:3 should contain a word ending in taa marbuta"
+    assert salata["cut"], salata["why"]
+
+
+def test_the_two_cases_the_ear_named():
+    """Ikhfa refused by rule, idgham refused by a letter gone missing, and the
+    ghunna cut after `hudan` kept."""
+    # Found by their phonemes, not by their spelling: the first version of
+    # this test wrote the shadda and the kasra in the other order and simply
+    # failed to match.
+    rows = O.explain("2:4:1-2:4:8")
+    minn = next(r for r in rows if r["alone"] == ["m", "i", "n"])
+    assert not minn["cut"]
+    assert minn["why"] == "lost its final letter"
+    assert minn["here"] == ["m̃", "i"]
+
+    hudan = next(r for r in rows if r["here"] == ["h", "u", "d", "a"])
+    assert hudan["cut"], "the ghunna cut was judged good by ear"
+
+    ikhfa = [r for r in O.explain("2:3:1-2:3:12") if r["why"] == "ikhfaa"]
+    assert ikhfa and not ikhfa[0]["cut"]
