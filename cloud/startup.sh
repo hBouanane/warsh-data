@@ -61,6 +61,36 @@ fi
 chmod 777 "$WORK"
 df -h "$WORK" | tail -1
 
+# Everything the run needs, installed here rather than assumed of the image.
+# A fresh VM, a different image family or a rebuilt one after a stockout in
+# another zone should all end up in the same place.
+export DEBIAN_FRONTEND=noninteractive
+if ! command -v git >/dev/null || ! command -v ffmpeg >/dev/null; then
+  apt-get update -qq
+  # ffmpeg is not optional: the source recordings arrive as mp3 and are
+  # converted here, and the augmentation shells out to it per clip.
+  apt-get install -y -qq git ffmpeg curl ca-certificates
+fi
+
+# Python 3.12 through uv rather than apt. Debian has no 3.12 package and the
+# deadsnakes archive is Ubuntu only, so apt would silently leave whatever the
+# image shipped; uv fetches a build on any distro and takes seconds.
+export PATH="$HOME/.local/bin:$PATH"
+if ! command -v uv >/dev/null; then
+  curl -LsSf https://astral.sh/uv/install.sh | sh
+fi
+uv python install 3.12
+
+# A virtual environment, so the run does not depend on, or disturb, whatever
+# the deep-learning image has in its own site-packages -- its torch is pinned
+# to the image's CUDA and its transformers can be years behind.
+if [ ! -x "$WORK/venv/bin/python" ]; then
+  uv venv --python 3.12 "$WORK/venv"
+fi
+# shellcheck disable=SC1091
+. "$WORK/venv/bin/activate"
+python -V
+
 if [ ! -d "$WORK/warsh-data" ]; then
   git clone -q "$REPO" "$WORK/warsh-data"
   git clone -q "$LAB" "$WORK/warsh-lab"
@@ -68,13 +98,20 @@ else
   git -C "$WORK/warsh-data" pull -q || true
 fi
 
-pip install -q -e "$WORK/warsh-lab"
-pip install -q --no-deps -e "$WORK/warsh-data"
-pip install -q huggingface_hub pyarrow rapidfuzz quranic-phonemizer \
+# torch from its own index: the wheels on PyPI are cpu-only on some platforms,
+# and a cpu torch on an L4 fails as a slow run rather than as an error.
+if ! python -c "import torch; assert torch.cuda.is_available()" 2>/dev/null; then
+  uv pip install -q torch --index-url https://download.pytorch.org/whl/cu124
+fi
+uv pip install -q -e "$WORK/warsh-lab"
+uv pip install -q --no-deps -e "$WORK/warsh-data"
+uv pip install -q huggingface_hub pyarrow rapidfuzz quranic-phonemizer \
   soundfile "transformers>=4.38" bitsandbytes wandb
+python -c "import torch; print(f'torch {torch.__version__}, cuda {torch.cuda.is_available()}')"
 
 export HF_HOME="$WORK/hf"
-[ -n "$HF_TOKEN" ] && huggingface-cli login --token "$HF_TOKEN" --add-to-git-credential
+[ -n "$HF_TOKEN" ] && { hf auth login --token "$HF_TOKEN" --add-to-git-credential \
+  || huggingface-cli login --token "$HF_TOKEN" --add-to-git-credential; }
 [ -n "$WANDB_KEY" ] && export WANDB_API_KEY="$WANDB_KEY"
 
 cd "$WORK/warsh-data"
