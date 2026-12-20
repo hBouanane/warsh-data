@@ -119,3 +119,16 @@ def test_the_pausal_form_at_a_stop_is_correct_not_a_missing_vowel():
 def test_a_real_error_is_still_caught_through_a_stop():
     assert word_verdict("rˤ a bb a k".split(),
                           "rˤ a bb a k ʔ |".split())[0] == "wrong"
+
+
+def test_stopping_with_the_ending_still_sounded_is_reported():
+    """A stop takes the pausal form. This is the one thing about a stop worth
+    telling the reciter, and the exact opposite of the pausal case: there the
+    vowel is gone and a stop was heard, which is right."""
+    want = "rˤ a bb u k a".split()
+    assert word_verdict(want, "rˤ a bb u k a |".split()) == (
+        "minor", "stopped here without dropping the ending")
+    # The same stop with the ending dropped is correct reading.
+    assert word_verdict(want, "rˤ a bb u k |".split())[0] == "ok"
+    # And a word whose reference form is already pausal cannot trigger it.
+    assert word_verdict("rˤ a bb a k".split(), "rˤ a bb a k |".split())[0] == "ok"

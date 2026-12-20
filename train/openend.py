@@ -78,8 +78,10 @@ learn that hiss means the audio stopped. Any silence this pipeline adds has to
 be indistinguishable from the silence already around it, and a clip that
 should sound like a real room gets that from augmentation, over all of it.
 
-It claims nothing about the reciter: silence after the audio is a fact about
-the recording, and carries no stop token with it.
+Adding it is not cosmetic: silence after the sound makes the clip a person
+stopping, and the label then carries a stop -- after a word that kept its
+vowel, which is the learner's mistake the corpus contains no other example of.
+See cut_at.
 """
 
 FADE = 0.005
@@ -207,28 +209,30 @@ def token_spans(model, vocab: Vocab, extractor, wave: np.ndarray,
 def cut_at(wave: np.ndarray, spans: Sequence[Tuple[str, float, float]],
            index: int, margin: float = MARGIN,
            fade: float = FADE, tail: float = 0.0,
-           rng: Optional[np.random.Generator] = None
-           ) -> Tuple[np.ndarray, str]:
+           rng: Optional[np.random.Generator] = None,
+           pause: str = PAUSE) -> Tuple[np.ndarray, str]:
     """Audio up to the end of token ``index``, and the label for it.
 
-    **No stop token at the end, and the reason is worth writing down**,
-    because the opposite is tempting and I briefly agreed with it. From the
-    microphone's point of view the sound ceases and silence follows, which
-    looks exactly like stopping; so why not label a stop, since the only thing
-    missing is the pausal form?
+    **The silence decides the label.** With no tail the clip is a window that
+    ran out: the sound simply stops mid-phrase, nothing followed it, and no
+    stop was made -- the final word's vowel is not merely undropped but
+    articulated *into* a word that is no longer there, with the tanween
+    sounded for the liaison and an idgham already assimilating towards a
+    consonant that never arrives. A stop token over that asserts something the
+    performance contradicts, so there is none.
 
-    Because the reciter did not stop, and the audio we keep says so. The final
-    word's vowel is not merely undropped -- it is articulated *into* a word
-    that is no longer there. The tanween is sounded for the liaison, an idgham
-    or iqlab has already assimilated towards the next consonant, the tongue is
-    already moving. Those traces are inside the retained signal, and a stop
-    token over them would assert something the performance contradicts.
+    Add silence after it and the same audio becomes a different event. Sound,
+    then nothing: that is a person stopping. And they stopped with the ending
+    still pronounced, which is waqf with the vowel sounded -- incorrect
+    reading, since a stop takes the pausal form. So the label says exactly
+    that: the word with its vowel, then the stop.
 
-    That fact belongs to the recording, not to the recitation, and the label
-    describes the recitation.
-
-    The silence needs no token: CTC's blank covers it, as it already covers
-    the lead-in silence every clip has.
+    Which makes these clips the only examples in the corpus of a *wrong* stop.
+    Every other stop in the data is a professional's, taken correctly in the
+    pausal form, so the model has no way to recognise the mistake a learner
+    actually makes. These give it one, correctly labelled, and the label is
+    true either way -- what changes is not the audio of the recitation but
+    whether a stop happened after it.
 
     The seam is taken from where the *next* sound starts, not from where this
     one is said to end. A CTC peak is late and its frames are a token's
@@ -251,7 +255,8 @@ def cut_at(wave: np.ndarray, spans: Sequence[Tuple[str, float, float]],
         gen = rng or np.random.default_rng()
         hush = gen.standard_normal(int(tail * SAMPLE_RATE)).astype(np.float32)
         out = np.concatenate([out, hush * SILENCE_FLOOR])
-    return out, " ".join(tok for tok, _, _ in spans[: index + 1])
+    label = " ".join(tok for tok, _, _ in spans[: index + 1])
+    return out, (f"{label} {pause}" if tail > 0 else label)
 
 
 def word_ends(span_ref: str, riwayah: str = "warsh") -> List[int]:

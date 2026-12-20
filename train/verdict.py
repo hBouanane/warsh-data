@@ -156,6 +156,24 @@ def _pausal(expected: Sequence[str], heard: Sequence[str]) -> bool:
     return bool(want) and want[-1] in VOWELS and got == want[:-1]
 
 
+def _stopped_on_a_vowel(expected: Sequence[str], heard: Sequence[str]) -> bool:
+    """Whether the reciter stopped here with the word's ending still sounded.
+
+    A stop takes the pausal form. Stopping on a sounded vowel is the one thing
+    about a stop that is worth reporting, and it is the opposite of _pausal:
+    there the vowel is gone and a stop was heard, which is right; here the
+    vowel is there and a stop was heard, which is not.
+
+    It only fires where the reference carries on -- a word mid-phrase, whose
+    continuous form ends in a short vowel. The last word of a recitation is
+    already in its pausal form, so it cannot match.
+    """
+    if PAUSE not in list(heard):
+        return False
+    want, got = fold(expected), fold(heard)
+    return bool(want) and want[-1] in VOWELS and got == want
+
+
 def word_verdict(expected: Sequence[str],
                  heard: Sequence[str]) -> Tuple[str, str]:
     """``(outcome, detail)`` for one word."""
@@ -175,6 +193,8 @@ def word_verdict(expected: Sequence[str],
 
     if _pausal(expected, heard):
         return "ok", ""
+    if _stopped_on_a_vowel(expected, heard):
+        return "minor", "stopped here without dropping the ending"
     if shorten(expected) == shorten(heard):
         if fold(expected) == fold(heard):
             return "ok", ""
