@@ -98,3 +98,24 @@ def test_a_word_carries_the_span_it_was_heard_in():
 def test_the_summary_counts_tiers_apart():
     judged = judge_words(_words(), "q u n h u w a")
     assert summarise(judged)["wrong"] == 1
+
+
+def test_a_stop_is_never_an_error_either_way():
+    """Pausing for breath is not a wrong word, a wrong ayah or a wrong
+    diacritic. Flagging it is a false alarm on correct recitation."""
+    want = "rˤ a bb a k".split()
+    assert word_verdict(want, "rˤ a bb a k |".split())[0] == "ok"
+    assert word_verdict("rˤ a bb a k |".split(), want)[0] == "ok"
+
+
+def test_the_pausal_form_at_a_stop_is_correct_not_a_missing_vowel():
+    """rabbuka read at a waqf is rabbuk, and that is the right reading."""
+    want = "rˤ a bb u k a".split()
+    assert word_verdict(want, "rˤ a bb u k |".split()) == ("ok", "")
+    # ...but the same vowel dropped with no stop heard is still reported.
+    assert word_verdict(want, "rˤ a bb u k".split())[0] == "minor"
+
+
+def test_a_real_error_is_still_caught_through_a_stop():
+    assert word_verdict("rˤ a bb a k".split(),
+                          "rˤ a bb a k ʔ |".split())[0] == "wrong"

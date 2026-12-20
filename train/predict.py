@@ -247,20 +247,26 @@ TOLERANT = {
 #: Never folded. These look like the entries above and are not: ص ض ط ظ are
 #: letters in their own right, and collapsing them would tell a learner that
 #: ص and س are the same sound -- the opposite of what a checker is for.
-KEEP_DISTINCT = ("sˤ", "dˤ", "tˤ", "ðˤ", "sˤsˤ", "dˤdˤ", "tˤtˤ", "ðˤðˤ",
-                 "|")
+KEEP_DISTINCT = ("sˤ", "dˤ", "tˤ", "ðˤ", "sˤsˤ", "dˤdˤ", "tˤtˤ", "ðˤðˤ")
 """Never softened away, in either mode.
 
 The emphatics are letters, not rules: sˤ and s are different letters of the
 alphabet, and folding them together would let a reciter read sin for saad
 and be told they were right.
 
-The stop is here for the opposite reason to the rest of tolerant mode. Every
-other entry exists to stop the checker complaining about something that is
-not an error. A stop missed is a real error that a checker will otherwise
-*fail to report*: run two verses together and no letter changes and no vowel
-changes, so without this token the reading passes. Tolerating the stop would
-reintroduce the exact gap the token was added to close.
+The stop used to be in this list, on the argument that running two verses
+together changes no letter and no vowel, so a checker without the token
+would pass it. That argument assumed running them together is an error. It
+is not: joining across a verse end is permitted reading, and pausing for
+breath mid-ayah is permitted too. Neither is a wrong word, a wrong ayah or a
+wrong diacritic, so neither is reported.
+
+What the token is for is the label, where it explains why a word read at a
+stop has lost its final vowel -- without it the model learns that vowel is
+optional everywhere and can no longer report a vowel genuinely dropped. It
+earns its place by making *vowels* judgeable, and is not itself judged. See
+verdict.PAUSE; `evaluate` still scores it, because measuring the model is a
+different job from telling a reciter what they got wrong.
 """
 
 

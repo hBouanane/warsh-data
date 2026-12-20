@@ -59,6 +59,7 @@ ALLOPHONES = {
     "rˤ": "r", "rˤrˤ": "rr", "lˤ": "l", "lˤlˤ": "ll",
     "ʔ̞": "ʔ",
     "Q": None,
+    "|": None,
 }
 """Sounds a tajweed rule produces from a letter, folded back to the letter.
 
@@ -68,8 +69,29 @@ vanishing: tashil softens a hamza, it does not remove it, and a hamza that
 is simply absent is a different reading.
 """
 
-STRICT = {"sˤ", "dˤ", "tˤ", "ðˤ", "sˤsˤ", "dˤdˤ", "tˤtˤ", "ðˤðˤ", "ʔ", "|"}
-"""Never folded away. Saad is not seen, and a stop is not optional."""
+STRICT = {"sˤ", "dˤ", "tˤ", "ðˤ", "sˤsˤ", "dˤdˤ", "tˤtˤ", "ðˤðˤ", "ʔ"}
+"""Never folded away. Saad is not seen, and a hamza is not optional."""
+
+PAUSE = "|"
+"""The stop, which is reported to nobody.
+
+It used to be in STRICT, and that was wrong, because it confused the two jobs
+the token has. In the *label* it is essential: a reciter who stops drops the
+final vowel, and without a token saying why, the model sees that word
+sometimes with its vowel and sometimes without, with nothing to explain the
+difference -- so it learns the vowel is optional everywhere and can no longer
+tell anyone they dropped one.
+
+In the *verdict* it must not appear at all. Stopping for breath in the middle
+of an ayah is not a wrong word, a wrong ayah, or a wrong diacritic -- it is
+not an error this checks for -- and flagging it is a false alarm on correct
+recitation, which is the thing that must be rare. It is also unreliable in
+the one place it is most tempting to use: every training clip ends at a stop,
+so a stop at the end of a recording says only that the audio ended.
+
+So the token exists so that *vowels* can be judged, and is itself never
+judged. ALLOPHONES folds it away for both sides of the comparison.
+"""
 
 
 def fold(tokens: Sequence[str]) -> List[str]:
@@ -120,6 +142,20 @@ def _only_final_nasal(want: Sequence[str], got: Sequence[str]) -> bool:
     return want[-1] in NASALS
 
 
+def _pausal(expected: Sequence[str], heard: Sequence[str]) -> bool:
+    """Whether the word is the expected one said in its pausal form.
+
+    A stop drops the final short vowel, so the word read at a waqf is one
+    token shorter than the same word read on. That is correct Arabic, not a
+    missing vowel, and it is only correct where a stop was actually heard --
+    which is the one thing the stop token is good for.
+    """
+    if PAUSE not in list(heard):
+        return False
+    want, got = fold(expected), fold(heard)
+    return bool(want) and want[-1] in VOWELS and got == want[:-1]
+
+
 def word_verdict(expected: Sequence[str],
                  heard: Sequence[str]) -> Tuple[str, str]:
     """``(outcome, detail)`` for one word."""
@@ -137,6 +173,8 @@ def word_verdict(expected: Sequence[str],
             return "wrong", f"missing {' '.join(lost)}"
         return "wrong", "a different word"
 
+    if _pausal(expected, heard):
+        return "ok", ""
     if shorten(expected) == shorten(heard):
         if fold(expected) == fold(heard):
             return "ok", ""
