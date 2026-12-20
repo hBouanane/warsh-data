@@ -59,18 +59,39 @@ def test_a_word_end_outranks_a_mid_word_cut():
     assert picks[0] == 3
 
 
-def test_a_cut_is_refused_only_where_the_word_lost_a_letter():
-    """2:4 at Hussary has two assimilations and only one spoils a cut.
+def test_a_cut_is_refused_where_the_ending_reaches_into_the_next_word():
+    """2:4 at Hussary has two assimilations and only one spoils the cut.
 
-        hudan -> min       idgham bi-ghunnah     sounds right
+        hudan -> min       idgham bi-ghunnah     judged good by ear
         min -> rabbihim    idgham bila-ghunnah   an audible ra at the end
 
     `hudan` gives up its tanween, which drops at a stop in any case. `min`
-    gives up its n -- and `min` at a stop is `min`, never `mi`. Refusing both
-    was too blunt; the ghunna cut was judged good by ear.
+    gives up its n, and `min` at a stop is `min`, never `mi`.
     """
     ends, fused = O.word_boundaries("2:4:1-2:4:8")
     assert ends == [7, 11, 15, 17, 24, 34, 38, 47]
-    assert sorted(fused) == [17]
-    safe = O.word_ends("2:4:1-2:4:8")
-    assert 15 in safe and 17 not in safe
+    assert 15 not in fused
+    assert 17 in fused
+
+
+def test_ikhfa_is_refused_although_the_noon_is_still_there():
+    """Ikhfa is not a merger -- the noon stays and only changes place, so
+    going by the phonemiser's merger list missed it and `min` before a qaf
+    came out cuttable. The hum is velar because the tongue is already where
+    the qaf will be, which is a word that has not been said.
+    """
+    ends, fused = O.word_boundaries("2:3:1-2:3:12")
+    assert 47 in fused
+
+
+def test_heaviness_and_a_silent_prosthetic_hamza_are_not_losses():
+    """Two things that look like a changed ending and are not: a raa heavy in
+    context and light alone, and a word whose prosthetic hamza is silent when
+    joined to what came before -- `allah` is `lˤlˤ aˤ: h i` in context against
+    `ʔ a lˤlˤ aˤ: h` alone. Counting consonants refused a fifth of all word
+    ends between them."""
+    # al-hamdu: `ʔ a l ħ a m d Q` alone, and in context after a joined word
+    # the prosthetic hamza is silent -- four consonants against five.
+    assert O._keeps_its_letters("warsh", "1:1:1", "l ħ a m d u".split())
+    # rabbi: heavy raa in context, and the comparison folds heaviness away.
+    assert O._keeps_its_letters("warsh", "1:1:3", "r a bb i".split())

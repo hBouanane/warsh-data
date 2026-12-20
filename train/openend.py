@@ -33,6 +33,7 @@ ending is pausal and would be a lie in the middle of a phrase.
 
 from __future__ import annotations
 
+import functools
 import sys
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
@@ -48,9 +49,80 @@ PAUSE = "|"
 
 VOWELS = {"a", "i", "u", "a:", "i:", "u:", "aˤ:", "ɛ:"}
 
+IGNORED = VOWELS | {"Q"}
+"""Not letters, for the purpose of asking whether a letter went missing.
 
-def _keeps_its_letters(phonemizer, ref: str, in_context: Sequence[str]) -> bool:
-    """Whether the word still has all its consonants in this context.
+``Q`` is the qalqala release and exists only at a stop: `al-hamdu` read alone
+ends `... d Q`, and in the middle of a phrase it is `... d u`. Comparing it
+as a consonant made every qalqala letter look like a changed ending.
+"""
+
+ANTICIPATES = {
+    "ikhfaa", "ikhfaa_shafawi", "iqlab",
+    "idgham_bi_ghunnah", "idgham_bila_ghunnah", "idgham_shafawi",
+    "idgham_mutamathilayn", "idgham_mutaqaribayn",
+    "idgham_mutajanisayn_kamil", "idgham_mutajanisayn_naqis",
+}
+"""Rules whose sound is shaped by a letter that has not been said yet.
+
+The phonemiser's own summaries are the test. Ikhfa is "hidden as a hum held
+at the following letter's place" -- the hum is velar before a qaf because the
+tongue is already where the qaf will be. Iqlab "becomes a hummed meem before
+baa". Every idgham merges into the letter after it. In all of them the
+retained audio carries the articulation of a word that is about to be cut
+away, which is what makes the clip end on something audibly unfinished.
+
+Not here, and deliberately: tafkheem and tarqeeq, which are properties of the
+letter and its own vowel; the madds, where only the *length* depends on what
+follows and the length is wholly inside the retained audio; lam shamsiyyah,
+which happens inside a word; and the waqf rules, which only apply at a stop.
+Checking "does this word end differently than it would alone" instead refused
+31% of word ends, most of them for a heavy or light raa -- a difference that
+is entirely in the audio we keep.
+"""
+
+
+_PLAIN = {"rˤ": "r", "rˤrˤ": "rr", "lˤ": "l", "lˤlˤ": "ll"}
+"""Heaviness folded away before comparing.
+
+Tafkheem and tarqeeq decide whether a raa or a laam is said heavy or light,
+and they are properties of the letter and its own vowel -- the whole of it is
+in the audio being kept. An earlier version compared the sounds as they came
+and refused 31% of word ends, most for a raa that is heavy in context and
+light alone.
+"""
+
+
+@functools.lru_cache(maxsize=4)
+def _phonemizer(riwayah: str):
+    """One phonemiser per riwayah, built once.
+
+    Building it is most of the cost of using it: reading a word takes 6 ms
+    and constructing the object around it took 400. A version of this that
+    constructed one per call made a single clip cost five seconds, which
+    looked like the lookup being too slow to run over the corpus at all.
+    """
+    from quranic_phonemizer import Phonemizer
+
+    return Phonemizer(riwayah=riwayah)
+
+
+@functools.lru_cache(maxsize=200_000)
+def _alone(riwayah: str, ref: str) -> tuple:
+    """One word read by itself, where a span query applies the pausal form.
+
+    Cached by word: the question is asked of every word end of every clip,
+    and the corpus says the same words many thousands of times.
+    """
+    try:
+        return tuple(_phonemizer(riwayah).analyse(ref).phonemes())
+    except Exception:
+        return ()
+
+
+def _keeps_its_letters(riwayah: str, ref: str,
+                       in_context: Sequence[str]) -> bool:
+    """Whether the word ends as it would if read alone.
 
     The question a merged boundary raises is what the word gave up. Reading it
     alone answers that without going near the orthography -- a span query of
@@ -65,17 +137,32 @@ def _keeps_its_letters(phonemizer, ref: str, in_context: Sequence[str]) -> bool:
     its n into the next word, and `min` at a stop is `min`, never `mi` -- so
     its label would describe a word nobody says.
 
+    A lost consonant is not the only way the next word reaches back, though.
+    Ikhfa leaves the noon in place but moves it: before a qaf it is ``ŋ``,
+    velar, shaped by a consonant that has not been said yet. Iqlab turns it
+    into ``m``. The count is unchanged and the boundary is still spoken into
+    the word being removed, so the final consonant's identity is checked too.
+
+    Only the last consonant, deliberately, and for two reasons. A word can
+    borrow at its *start* without that affecting its end -- ``rabbihim`` is
+    ``rˤrˤ ...`` in context and ``rˤ ...`` alone, having taken the previous
+    word's n into its gemination. And a word beginning with a prosthetic
+    hamza loses it when joined to what came before: ``allah`` is ``lˤlˤ aˤ: h
+    i`` in context against ``ʔ a lˤlˤ aˤ: h`` alone. Counting consonants made
+    both look like loss, and refused a fifth of all word ends for it.
+
     Written against the orthography first, and that failed: this text writes
     an assimilating tanween as a single inverted damma (U+0657) rather than
     any tanween mark, so looking for one found nothing.
     """
-    try:
-        alone = phonemizer.analyse(ref).phonemes()
-    except Exception:
+    alone = _alone(riwayah, ref)
+    if not alone:
         return False
-    want = [t for t in alone if t not in VOWELS]
-    got = [t for t in in_context if t not in VOWELS]
-    return len(got) >= len(want)
+    want = [_PLAIN.get(t, t) for t in alone if t not in IGNORED]
+    got = [_PLAIN.get(t, t) for t in in_context if t not in IGNORED]
+    if not want or not got:
+        return False
+    return got[-1] == want[-1]
 
 MARGIN = -0.10
 """Where to cut, relative to the next sound's aligned start, in seconds.
@@ -329,10 +416,7 @@ def word_boundaries(span_ref: str, riwayah: str = "warsh"):
     So a merged boundary is refused only when the word before it has given up
     a consonant -- see _keeps_its_letters.
     """
-    from quranic_phonemizer import Phonemizer
-
-    phonemizer = Phonemizer(riwayah=riwayah)
-    result = phonemizer.analyse(span_ref)
+    result = _phonemizer(riwayah).analyse(span_ref)
     last: dict = {}
     order: List = []
     for i, sound in enumerate(result.sounds):
@@ -345,16 +429,24 @@ def word_boundaries(span_ref: str, riwayah: str = "warsh"):
     for i, sound in enumerate(result.sounds):
         starts.setdefault(sound.word_id, i)
 
+    # Every word end, not only the merged ones. Ikhfa is not a merger -- the
+    # noon stays where it is and only changes place -- so going by the merger
+    # list missed it entirely, and `min` before a qaf came out cuttable.
+    # Sounds carrying a rule that reaches into the next word.
+    anticipating = {sound_id.value
+                    for occurrence in result.rule_occurrences
+                    if occurrence.rule_id.value in ANTICIPATES
+                    for sound_id in occurrence.sound_ids}
+
     fused = set()
-    for merger in result.mergers:
-        word_id = merger.before_word_id
-        if word_id not in last:
-            continue
-        where = list(last).index(word_id)
+    for where, word_id in enumerate(order):
+        end = last[word_id]
         ref = result.words[where].ref if where < len(result.words) else None
-        here = sounds[starts[word_id]: last[word_id] + 1]
-        if not ref or not _keeps_its_letters(phonemizer, ref, here):
-            fused.add(last[word_id])
+        here = sounds[starts[word_id]: end + 1]
+        if end in anticipating:
+            fused.add(end)
+        elif not ref or not _keeps_its_letters(riwayah, ref, here):
+            fused.add(end)
     return ends, fused
 
 
