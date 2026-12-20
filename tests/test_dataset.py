@@ -205,7 +205,19 @@ def test_a_run_crossing_a_surah_is_refused():
 def test_vocabulary_is_the_sorted_set_of_phonemes_seen():
     examples = [D.Example("a", ["a"], "r/1", "r", 55, 1.0, "b a: ll"),
                 D.Example("b", ["b"], "r/1", "r", 55, 1.0, "a: q")]
-    assert D.vocabulary(examples) == ["a:", "b", "ll", "q"]
+    assert D.vocabulary(examples) == ["a:", "b", "ll", "q", D.PAUSE]
+
+
+def test_the_stop_takes_the_last_id_so_earlier_ids_do_not_move():
+    """Sorted, "|" lands between zz and ð and shifts twenty ids. A warm start
+    from a checkpoint trained before the stop existed would then wire twenty
+    phonemes to the wrong row of the head -- silently."""
+    examples = [D.Example("a", ["a"], "r/1", "r", 55, 1.0, f"z {D.PAUSE} ð a")]
+    vocab = D.vocabulary(examples)
+    assert vocab[-1] == D.PAUSE
+    assert vocab[:-1] == sorted(vocab[:-1])
+    without = D.vocabulary([D.Example("b", ["b"], "r/1", "r", 55, 1.0, "z ð a")])
+    assert vocab[:len(without) - 1] == without[:-1]
 
 
 def test_splits_round_trip_through_disk(tmp_path):

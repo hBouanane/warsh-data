@@ -353,12 +353,27 @@ def write_splits(splits: Sequence[Split], out_dir: Path) -> Dict[str, Path]:
     return written
 
 
-def vocabulary(examples: Iterable[Example]) -> List[str]:
-    """Every phoneme seen, sorted.  The CTC blank is added by the trainer."""
+def vocabulary(examples: Iterable[Example], pause: str = PAUSE) -> List[str]:
+    """Every phoneme seen, sorted, with the stop last.
+
+    The CTC blank is added by the trainer, which takes index 0.
+
+    The stop goes at the end rather than in sort order, and that is not
+    cosmetic. Sorted, "|" is U+007C and lands between ``zz`` and ``ð``,
+    shifting the ids of the twenty tokens after it. A model warm-started from
+    a checkpoint trained before the stop existed would then have twenty
+    phonemes wired to the wrong row of its output head -- no crash, no
+    warning, just a run that learns badly for a reason nothing reports.
+
+    Kept last, every id a previous vocabulary assigned stays where it was and
+    the stop takes the new one, so growing the head by a row is all that a
+    warm start needs. Any token added later should go the same way.
+    """
     seen = set()
     for example in examples:
         seen.update(example.phonemes.split())
-    return sorted(seen)
+    seen.discard(pause)
+    return sorted(seen) + [pause]
 
 def push_splits(repo_id: str, out_dir: Path, token: Optional[str] = None,
                 private: bool = False, extra: Sequence[Path] = ()) -> str:
