@@ -329,3 +329,24 @@ def test_a_hand_made_basmala_label_outranks_every_drop_rule(tmp_path):
     policy = D.mark_policy([_marked("ahmad-deban", at=2,
                                     sid="ahmad-deban__002__0000")], corrections)
     assert not policy["drop"]
+
+
+def test_the_basmala_stop_follows_the_annotation_not_a_rule(tmp_path):
+    """Both facts were judged by hand: whether the basmala is in the audio,
+    and whether a stop followed it. Writing a stop for all 275 was the join
+    bug in reverse -- a stop where the reciter carried on."""
+    path = tmp_path / "verdicts.jsonl"
+    path.write_text(
+        json.dumps({"segment_id": "stopped__001__0000", "verdict": "yes",
+                    "waqf": True}) + "\n" +
+        json.dumps({"segment_id": "joined__001__0000", "verdict": "yes"}) + "\n",
+        encoding="utf-8")
+    c = D.load_corrections(path)
+    assert c["basmala_stop"] == {"stopped__001__0000"}
+
+    stopped = D.apply_correction("q a d", "stopped__001__0000", c)
+    joined = D.apply_correction("q a d", "joined__001__0000", c)
+    assert stopped.endswith("rˤ a ħ i: m | q a d")
+    # ar-rahim is majrur: its kasra is sounded when he reads on.
+    assert joined.endswith("rˤ a ħ i: m i q a d")
+    assert D.PAUSE not in joined

@@ -220,26 +220,6 @@ class ClipStore:
         return _stitch(parts, clip, self.rng)
 
 
-def _noise_floor(parts: Sequence[np.ndarray]) -> float:
-    """RMS of the quietest 50 ms in the clip, as a stand-in for the room.
-
-    A low percentile of the samples would be fooled by the zero crossings
-    that any waveform passes through many times a second; a short window
-    finds a stretch that is quiet for a while, which is what a noise floor
-    is. Capped, so a clip with no quiet stretch cannot produce a gap that
-    drowns the recitation.
-    """
-    whole = np.concatenate(parts) if len(parts) > 1 else parts[0]
-    win = int(0.05 * SAMPLE_RATE)
-    if whole.size < win * 2:
-        return 0.0
-    usable = whole[:whole.size - (whole.size % win)].reshape(-1, win)
-    rms = np.sqrt((usable.astype(np.float64) ** 2).mean(axis=1))
-    quiet = float(rms.min())
-    loud = float(np.percentile(rms, 95)) or 1.0
-    return float(min(quiet, loud * 0.05))
-
-
 def _stitch(parts: Sequence[np.ndarray], clip: Clip, rng) -> np.ndarray:
     """Concatenate the parts with a silence between them.
 
@@ -255,17 +235,19 @@ def _stitch(parts: Sequence[np.ndarray], clip: Clip, rng) -> np.ndarray:
     means a stop" -- and it does not survive contact with a real reciter,
     whose pauses are as long as their breath requires.
 
-    A touch of the room is kept rather than digital zero: these recordings
-    have a noise floor, and a perfectly silent gap inside an otherwise noisy
-    clip is itself an artefact to key on.
+    The gap is filled at the same floor as every other silence this pipeline
+    makes -- see SILENCE_FLOOR. It used to be filled at this clip's own
+    measured noise floor, which sounds more faithful and is worse: that floor
+    can be ten times the lead-in's, so the one silence in the middle of the
+    clip was the loud one, and a model could find the stop by looking for it.
+    Where the clip should sound like a real room, augmentation does that over
+    the whole clip, gap included.
     """
     gap = float(rng.uniform(MIN_PAUSE, MAX_PAUSE))
     width = int(gap * SAMPLE_RATE)
-    # The floor is the quietest part of the clip, not its opening: the
-    # segmenter cuts tight to the speech, so the first samples of a segment
-    # are the recitation itself. Taking them would fill the pause with sound
-    # at the level of the voice.
-    level = _noise_floor(parts)
+    from warshdata.augment import SILENCE_FLOOR
+
+    level = SILENCE_FLOOR
     out = [parts[0]]
     for part in parts[1:]:
         hush = rng.standard_normal(width).astype(np.float32) * level

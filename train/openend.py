@@ -42,6 +42,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from train_ctc import SAMPLE_RATE, Vocab  # noqa: E402
+from warshdata.augment import SILENCE_FLOOR  # noqa: E402
 
 PAUSE = "|"
 
@@ -62,6 +63,23 @@ hamza.
 
 The lesson generalises past this constant: the model cannot be the judge of
 anything its own known failure would flatter.
+"""
+
+TAIL = (0.25, 0.9)
+"""Seconds of silence left after the seam.
+
+A file that simply stops is not what stopping sounds like: when somebody
+breaks off mid-phrase the microphone keeps running.
+
+At SILENCE_FLOOR, the same level as every other silence in the clip. It was
+briefly the clip's own measured room tone, which is louder, and that was the
+mistake: tone that appears only after the cut *is* the cue -- the model would
+learn that hiss means the audio stopped. Any silence this pipeline adds has to
+be indistinguishable from the silence already around it, and a clip that
+should sound like a real room gets that from augmentation, over all of it.
+
+It claims nothing about the reciter: silence after the audio is a fact about
+the recording, and carries no stop token with it.
 """
 
 FADE = 0.005
@@ -188,8 +206,29 @@ def token_spans(model, vocab: Vocab, extractor, wave: np.ndarray,
 
 def cut_at(wave: np.ndarray, spans: Sequence[Tuple[str, float, float]],
            index: int, margin: float = MARGIN,
-           fade: float = FADE) -> Tuple[np.ndarray, str]:
+           fade: float = FADE, tail: float = 0.0,
+           rng: Optional[np.random.Generator] = None
+           ) -> Tuple[np.ndarray, str]:
     """Audio up to the end of token ``index``, and the label for it.
+
+    **No stop token at the end, and the reason is worth writing down**,
+    because the opposite is tempting and I briefly agreed with it. From the
+    microphone's point of view the sound ceases and silence follows, which
+    looks exactly like stopping; so why not label a stop, since the only thing
+    missing is the pausal form?
+
+    Because the reciter did not stop, and the audio we keep says so. The final
+    word's vowel is not merely undropped -- it is articulated *into* a word
+    that is no longer there. The tanween is sounded for the liaison, an idgham
+    or iqlab has already assimilated towards the next consonant, the tongue is
+    already moving. Those traces are inside the retained signal, and a stop
+    token over them would assert something the performance contradicts.
+
+    That fact belongs to the recording, not to the recitation, and the label
+    describes the recitation.
+
+    The silence needs no token: CTC's blank covers it, as it already covers
+    the lead-in silence every clip has.
 
     The seam is taken from where the *next* sound starts, not from where this
     one is said to end. A CTC peak is late and its frames are a token's
@@ -208,6 +247,10 @@ def cut_at(wave: np.ndarray, spans: Sequence[Tuple[str, float, float]],
     if taper > 1:
         ramp = 0.5 * (1 + np.cos(np.linspace(0, np.pi, taper)))
         out[-taper:] = (out[-taper:] * ramp).astype(out.dtype)
+    if tail > 0:
+        gen = rng or np.random.default_rng()
+        hush = gen.standard_normal(int(tail * SAMPLE_RATE)).astype(np.float32)
+        out = np.concatenate([out, hush * SILENCE_FLOOR])
     return out, " ".join(tok for tok, _, _ in spans[: index + 1])
 
 

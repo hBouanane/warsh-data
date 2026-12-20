@@ -507,7 +507,8 @@ def load_corrections(path: Optional[Path]) -> Dict[str, Any]:
     -- so the flag is satisfied by the correction, and dropping the clip
     threw away a hand-made label to avoid a problem the same label solved.
     """
-    out: Dict[str, Any] = {"basmala": set(), "drop": set(), "stops": {}}
+    out: Dict[str, Any] = {"basmala": set(), "basmala_stop": set(),
+                           "drop": set(), "stops": {}}
     if not path or not Path(path).exists():
         return out
     for line in Path(path).read_text(encoding="utf-8").splitlines():
@@ -519,6 +520,8 @@ def load_corrections(path: Optional[Path]) -> Dict[str, Any]:
             continue
         if row.get("verdict") == "yes":
             out["basmala"].add(sid)
+            if row.get("waqf"):
+                out["basmala_stop"].add(sid)
         elif row.get("waqf"):
             out["drop"].add(sid)
     return out
@@ -607,12 +610,26 @@ def internal_marks(label: str, mark: str = STOP_MARK) -> List[int]:
 
 def apply_correction(phonemes: str, segment_id: str,
                      corrections: Dict[str, Any], pause: str = PAUSE) -> str:
-    """Prepend the basmala where it was recited but not labelled."""
-    from .phonemes import BASMALA_PHONEMES
+    """Prepend the basmala where it was recited but not labelled.
 
-    if segment_id in corrections.get("basmala", ()):
+    With a stop after it only where the reciter made one. Both facts are in
+    the annotation -- ``verdict`` says the basmala is there, ``waqf`` says he
+    paused after it -- and writing a stop for all 275 was the same class of
+    error as the join bug, in the other direction: the join wrote a
+    continuation where a stop happened, this wrote a stop where a reciter
+    carried on. Benkirane reads straight from the basmala into ``alif lam ra``.
+
+    The basmala's own ending moves with it. Stopped it is ``... rahim``;
+    joined, ``ar-rahim`` is majrur and sounds its kasra, ``... rahimi``. So
+    this is not only whether to write the token.
+    """
+    from .phonemes import BASMALA_JOINED, BASMALA_PHONEMES
+
+    if segment_id not in corrections.get("basmala", ()):
+        return phonemes
+    if segment_id in corrections.get("basmala_stop", ()):
         return f"{BASMALA_PHONEMES} {pause} {phonemes}"
-    return phonemes
+    return f"{BASMALA_JOINED} {phonemes}"
 
 
 def dropped(clip_ids: Sequence[str], corrections: Dict[str, Any],

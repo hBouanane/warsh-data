@@ -33,6 +33,23 @@ __all__ = ["AugmentConfig", "augment", "pad_silence", "add_noise", "reverb",
 
 SAMPLE_RATE = 16000
 
+SILENCE_FLOOR = 1e-4
+"""The level of every silence this pipeline puts into a clip.
+
+One value, used for the lead-in, the tail, the gap at a join and the room left
+after an open-ended cut, because a silence that differs from the others is a
+cue the model can learn instead of the acoustics. The join gap used to be
+filled at the clip's own measured noise floor, which sounds more faithful and
+is worse: in a studio recording that floor is ten times the lead-in's, so the
+one silence in the middle of the clip was the loud one.
+
+Not digital zero either -- a microphone does not produce exact zeros, and a
+model trained on them can read them as a boundary marker rather than as the
+absence of speech. Where a clip should sound like a real room, that comes from
+augmentation, which runs over the whole clip and raises every silence in it
+together.
+"""
+
 
 @dataclass
 class AugmentConfig:
@@ -117,7 +134,7 @@ phone across the room.
 def pad_silence(wave: np.ndarray, rng: random.Random,
                 lead: tuple = (0.0, 1.5), tail: tuple = (0.0, 0.8),
                 sample_rate: int = SAMPLE_RATE,
-                noise_floor: float = 1e-4) -> np.ndarray:
+                noise_floor: float = SILENCE_FLOOR) -> np.ndarray:
     """Lead-in and tail silence, with a faint floor rather than true zeros.
 
     Digital silence is not a thing a microphone produces, and a model trained

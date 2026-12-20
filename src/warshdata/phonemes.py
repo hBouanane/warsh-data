@@ -51,6 +51,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 __all__ = ["SurahMap", "build_surah_map", "PhonemeIndex",
            "formula_phonemes", "ISTIADHA_PHONEMES", "BASMALA_PHONEMES",
+           "BASMALA_JOINED",
            "CLOSING_PHONEMES", "phonemize_spans"]
 
 #: Said before reciting and not part of the text, so the phonemiser has no span
@@ -66,6 +67,12 @@ ISTIADHA_PHONEMES = (
 BASMALA_PHONEMES = (
     "b i s m i ll a: h i rˤrˤ a ħ m a: n i rˤrˤ a ħ i: m"
 )
+#: The same, read on into the verse instead of stopped on. ``ar-rahim`` is
+#: majrur, so its kasra is sounded when the reciter does not stop -- the only
+#: difference between a basmala he paused after and one he joined. Which of
+#: the two a clip gets is annotated, not inferred: the judging pass recorded
+#: both whether the basmala was recited and whether a stop followed it.
+BASMALA_JOINED = BASMALA_PHONEMES + " i"
 #: Said after finishing, and likewise absent from the text.  Read off 3:95 for
 #: ``صدق الله`` -- note ``lˤlˤ aˤ:``, the heavy lam of the divine name after a
 #: fatha -- and off the close of ayat al-kursi for ``العظيم`` at a stop.
