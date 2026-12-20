@@ -54,6 +54,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tracking import Tracker  # noqa: E402
 
 SAMPLE_RATE = 16000
+MIN_PAUSE = 0.35
+MAX_PAUSE = 1.60
+"""How long a stitched-in pause may be, in seconds.
+
+The floor is the shortest waqf heard in the corpus and the ceiling is near
+the median gap the segmenter removed. Drawn per clip: a fixed length is a cue
+to memorise rather than a sound to recognise.
+"""
 #: w2v-BERT 2.0 is the encoder a comparable system used as its teacher before
 #: distilling to something phone-sized.  Starting from it rather than from
 #: scratch is worth several points: their ablation puts Arabic pre-training at
@@ -153,6 +161,12 @@ class ClipStore:
         self._order: List[str] = []
         self._fs = None
 
+    @property
+    def rng(self):
+        if getattr(self, "_rng", None) is None:
+            self._rng = np.random.default_rng(0)
+        return self._rng
+
     def _shard(self, source_id: str) -> Dict[str, bytes]:
         if source_id in self._cache:
             return self._cache[source_id]
@@ -201,7 +215,62 @@ class ClipStore:
                 return None
             wave, _ = sf.read(io.BytesIO(data), dtype="float32")
             parts.append(np.asarray(wave).reshape(-1))
-        return np.concatenate(parts) if len(parts) > 1 else parts[0]
+        if len(parts) == 1:
+            return parts[0]
+        return _stitch(parts, clip, self.rng)
+
+
+def _noise_floor(parts: Sequence[np.ndarray]) -> float:
+    """RMS of the quietest 50 ms in the clip, as a stand-in for the room.
+
+    A low percentile of the samples would be fooled by the zero crossings
+    that any waveform passes through many times a second; a short window
+    finds a stretch that is quiet for a while, which is what a noise floor
+    is. Capped, so a clip with no quiet stretch cannot produce a gap that
+    drowns the recitation.
+    """
+    whole = np.concatenate(parts) if len(parts) > 1 else parts[0]
+    win = int(0.05 * SAMPLE_RATE)
+    if whole.size < win * 2:
+        return 0.0
+    usable = whole[:whole.size - (whole.size % win)].reshape(-1, win)
+    rms = np.sqrt((usable.astype(np.float64) ** 2).mean(axis=1))
+    quiet = float(rms.min())
+    loud = float(np.percentile(rms, 95)) or 1.0
+    return float(min(quiet, loud * 0.05))
+
+
+def _stitch(parts: Sequence[np.ndarray], clip: Clip, rng) -> np.ndarray:
+    """Concatenate the parts with a silence between them.
+
+    The segmenter cuts the pause out: between two consecutive segments the
+    median gap in the original recording is 1.54 seconds, and not one pair
+    is contiguous. So concatenating glues speech directly to speech and
+    produces a clip in which the reciter never stops -- while the label says
+    they stopped, because the boundary is a waqf. The model would be trained
+    to read a stop token off a transition with no silence in it.
+
+    The length is drawn per clip rather than fixed. A constant silence is a
+    cue the model can learn instead of the acoustics -- "0.7 seconds exactly
+    means a stop" -- and it does not survive contact with a real reciter,
+    whose pauses are as long as their breath requires.
+
+    A touch of the room is kept rather than digital zero: these recordings
+    have a noise floor, and a perfectly silent gap inside an otherwise noisy
+    clip is itself an artefact to key on.
+    """
+    gap = float(rng.uniform(MIN_PAUSE, MAX_PAUSE))
+    width = int(gap * SAMPLE_RATE)
+    # The floor is the quietest part of the clip, not its opening: the
+    # segmenter cuts tight to the speech, so the first samples of a segment
+    # are the recitation itself. Taking them would fill the pause with sound
+    # at the level of the voice.
+    level = _noise_floor(parts)
+    out = [parts[0]]
+    for part in parts[1:]:
+        hush = rng.standard_normal(width).astype(np.float32) * level
+        out += [hush, part]
+    return np.concatenate(out)
 
 
 class CorpusDataset:

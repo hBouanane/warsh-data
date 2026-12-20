@@ -129,15 +129,25 @@ def test_single_examples_carry_the_phonemes_of_their_own_span():
     rows = [row("a", start=3, end=6)]
     examples = D.build_examples(index, rows, joins_per_single=0)
     assert len(examples) == 1
-    assert examples[0].phonemes == "w3 w4 w5"
+    assert examples[0].phonemes == "w3 w4 w5 |"
     assert not examples[0].joined
 
 
-def test_a_joined_example_is_phonemised_as_one_span_not_two():
-    """The join is not a stop. The reciter paused and carried on, so the word
-    before the pause keeps its final vowel; phonemising the halves separately
-    would put a pausal ending in the middle of the clip, which is the very
-    thing these joins exist to train away."""
+def test_a_joined_example_is_phonemised_per_part_not_as_one_span():
+    """Each part keeps its own pausal ending, with a stop token between.
+
+    This test used to assert the opposite, on the reasoning that a join is
+    not a stop: the reciter paused for breath but the sentence continued, so
+    the word before the pause keeps its final vowel.
+
+    That reasoning is wrong, and the segmentation itself says so. These
+    segments are cut *at* waqf -- the boundary exists because the segmenter
+    found a stop -- so the reciter did stop and did drop the final vowel. A
+    single span across the run labels that word continuous, demanding a vowel
+    the audio does not contain, and a model trained on it learns to flag the
+    stop a careful reciter makes. The false alarm is the label's, not the
+    model's.
+    """
     index = FakeIndex()
     rows = [row("a0", index=0, start=0, end=4, seconds=5.0),
             row("a1", index=1, start=4, end=8, seconds=6.0)]
@@ -145,10 +155,20 @@ def test_a_joined_example_is_phonemised_as_one_span_not_two():
     joined = [e for e in examples if e.joined]
     assert joined, "a join should have been made"
 
-    assert (55, 0, 8) in index.asked, "one span across both parts"
-    assert joined[0].phonemes == "w0 w1 w2 w3 w4 w5 w6 w7"
+    assert (55, 0, 4) in index.asked, "part one on its own"
+    assert (55, 4, 8) in index.asked, "part two on its own"
+    assert (55, 0, 8) not in index.asked, "never one span across the stop"
+    assert joined[0].phonemes == "w0 w1 w2 w3 | w4 w5 w6 w7 |"
     assert joined[0].seconds == 11.0
     assert joined[0].inner_pauses == [5.0], "the pause sits where part one ended"
+
+
+def test_every_clip_ends_with_a_stop():
+    """Every segment in the corpus was cut at a waqf, the last one included,
+    so the label ends in a stop whether or not anything follows it."""
+    index = FakeIndex()
+    examples = D.build_examples(index, [row("a")], joins_per_single=0)
+    assert examples[0].phonemes.split()[-1] == D.PAUSE
 
 
 def test_rows_the_index_cannot_place_are_dropped_not_mislabelled():
@@ -170,8 +190,8 @@ def test_joins_are_capped_relative_to_singles():
 
 
 def test_a_run_crossing_a_surah_is_refused():
-    """ref_start and ref_end index into one surah, so a span across two is
-    meaningless -- min/max over them would name a range in neither."""
+    """ref_start and ref_end index into one surah, so a run across two is
+    refused: the parts belong to different texts and nothing joins them."""
     index = FakeIndex()
     rows = [row("a0", index=0, surah=55, start=348, end=351),
             row("a1", index=1, surah=56, start=0, end=4)]

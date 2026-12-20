@@ -219,7 +219,21 @@ TOLERANT = {
 #: Never folded. These look like the entries above and are not: ص ض ط ظ are
 #: letters in their own right, and collapsing them would tell a learner that
 #: ص and س are the same sound -- the opposite of what a checker is for.
-KEEP_DISTINCT = ("sˤ", "dˤ", "tˤ", "ðˤ", "sˤsˤ", "dˤdˤ", "tˤtˤ", "ðˤðˤ")
+KEEP_DISTINCT = ("sˤ", "dˤ", "tˤ", "ðˤ", "sˤsˤ", "dˤdˤ", "tˤtˤ", "ðˤðˤ",
+                 "|")
+"""Never softened away, in either mode.
+
+The emphatics are letters, not rules: sˤ and s are different letters of the
+alphabet, and folding them together would let a reciter read sin for saad
+and be told they were right.
+
+The stop is here for the opposite reason to the rest of tolerant mode. Every
+other entry exists to stop the checker complaining about something that is
+not an error. A stop missed is a real error that a checker will otherwise
+*fail to report*: run two verses together and no letter changes and no vowel
+changes, so without this token the reading passes. Tolerating the stop would
+reintroduce the exact gap the token was added to close.
+"""
 
 
 def soften(phonemes: str) -> str:

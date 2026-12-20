@@ -168,44 +168,88 @@ def join_runs(rows: Sequence[Dict[str, Any]], max_seconds: float = MAX_SECONDS,
     return runs
 
 
-def _phonemes_for(index, rows: Sequence[Dict[str, Any]]) -> Optional[str]:
-    """Phonemes for a run, as one span when it is contiguous in the text.
+PAUSE = "|"
+"""The stop. Emitted wherever the reciter actually stopped.
 
-    A single span is asked for rather than each part phonemised separately and
-    concatenated, because the join between two segments is *not* a stop: the
-    reciter paused but the sentence continued, so the word before the pause
-    keeps its final vowel.  Phonemising the parts apart would put a pausal
-    ending in the middle of the clip -- the exact error these joins exist to
-    train away.
+Without it the model has no way to say "you did not stop here". A listener
+who runs two verses together drops no letter and changes no vowel -- the
+only difference is a silence that is not there -- so a checker with no stop
+token calls it correct. The same token lets the model report a stop it *did*
+hear, which is what distinguishes waqf from sakt: the pause is brief in both,
+but waqf drops the final vowel and sakt keeps it.
+"""
 
-    Falls back to the fixed opening formulas, which the phonemiser's text does
-    not contain: it begins al-Fatiha at ``الحمد``, so the basmala has no span
-    to ask for -- neither as the isti'adha-and-basmala that precede a surah,
-    nor as al-Fatiha's own first verse, which in our numbering it is.
+
+def _phonemes_for(index, rows: Sequence[Dict[str, Any]],
+                  pause: str = PAUSE) -> Optional[str]:
+    """Phonemes for a run: each part phonemised apart, joined by the stop.
+
+    I had this backwards, and it is worth writing down why, because the
+    wrong version is the more plausible one.
+
+    I reasoned that a join is not a stop -- the reciter paused for breath but
+    the sentence continued, so the word before the pause should keep its
+    final vowel -- and asked for one span across the whole run. The evidence
+    I cited for it was the pair ``ʃ a d i: d Q`` against ``ʃ a d i: d u w̃``,
+    the pausal form against the continuous one, and I read it as showing the
+    single span was right.
+
+    It showed the opposite. These segments are cut *at* waqf: the segmenter
+    found a stop there, which is why there is a boundary to join at all. The
+    reciter did stop, did drop the vowel, and the audio says so. A single
+    span labels that word continuous, so every joined clip taught the model
+    that a pausal ending is wrong -- and a model trained on it flags the stop
+    a careful reciter makes. That is the false alarm: not a defect in the
+    model but a defect in the label, learned faithfully.
+
+    So each part is phonemised separately, which gives each its pausal form
+    at its own end, and the parts are joined by an explicit stop token.
+
+    Falls back to the fixed opening formulas, which the phonemiser's text
+    does not contain: it begins al-Fatiha at ``الحمد``, so the basmala has no
+    span to ask for -- neither as the isti'adha-and-basmala that precede a
+    surah, nor as al-Fatiha's own first verse, which in our numbering it is.
     """
     from .phonemes import formula_phonemes
 
-    if len(rows) == 1:
-        formula = formula_phonemes(rows[0].get("label") or "")
-        if formula:
-            return formula
+    # One surah per run. Two consecutive segments can cross a surah boundary
+    # in the recording, and the audio of that is real -- but the reciter says
+    # the basmala between them, and the phonemiser's text does not contain it,
+    # so the label would be missing a whole phrase that is plainly audible.
+    # That is the error just corrected in 263 openings; not worth
+    # reintroducing for the handful of joins it would add.
+    surahs = {r.get("surah_number") for r in rows}
+    if len(surahs) > 1:
+        return None
 
-    surah = rows[0].get("surah_number")
-    if surah is None:
+    parts: List[str] = []
+    for row in rows:
+        formula = formula_phonemes(row.get("label") or "")
+        if formula:
+            parts.append(formula)
+            continue
+        surah = row.get("surah_number")
+        start, end = row.get("ref_start"), row.get("ref_end")
+        if surah is None or start is None or end is None:
+            return None
+        got = index.phonemes(surah, start, end)
+        if not got:
+            return None
+        parts.append(got)
+
+    if not parts:
         return None
-    if any(r.get("surah_number") != surah for r in rows):
-        return None
-    starts = [r.get("ref_start") for r in rows]
-    ends = [r.get("ref_end") for r in rows]
-    if any(s is None for s in starts) or any(e is None for e in ends):
-        return None
-    return index.phonemes(surah, min(starts), max(ends))
+    # The stop goes between the parts and at the end: every one of these
+    # segments was cut at a waqf, the last one included.
+    return f" {pause} ".join(parts) + f" {pause}"
 
 
 def build_examples(index, rows: Sequence[Dict[str, Any]],
                    max_seconds: float = MAX_SECONDS, max_parts: int = 3,
                    joins_per_single: float = 1.0,
-                   on_progress=None) -> List[Example]:
+                   on_progress=None,
+                   corrections: Optional[Dict[str, Any]] = None,
+                   drop_sources: Sequence[str] = ()) -> List[Example]:
     """Single-segment examples, plus joined ones that put a pause inside.
 
     ``joins_per_single`` caps how many joined clips are made per single clip.
@@ -215,9 +259,15 @@ def build_examples(index, rows: Sequence[Dict[str, Any]],
     """
     out: List[Example] = []
     for row in rows:
+        if corrections and dropped([row["segment_id"]], corrections,
+                                   drop_sources):
+            continue
         phonemes = _phonemes_for(index, [row])
         if not phonemes:
             continue
+        if corrections:
+            phonemes = apply_correction(phonemes, row["segment_id"],
+                                        corrections)
         out.append(Example(
             example_id=row["segment_id"],
             segment_ids=[row["segment_id"]],
@@ -246,9 +296,14 @@ def build_examples(index, rows: Sequence[Dict[str, Any]],
     runs = list(runs)
     random.Random(_JOIN_SEED).shuffle(runs)
     for run in runs[:budget]:
+        ids = [r["segment_id"] for r in run]
+        if corrections and dropped(ids, corrections, drop_sources):
+            continue
         phonemes = _phonemes_for(index, run)
         if not phonemes:
             continue
+        if corrections:
+            phonemes = apply_correction(phonemes, ids[0], corrections)
         pauses, elapsed = [], 0.0
         for part in run[:-1]:
             elapsed += part.get("duration_seconds") or 0.0
@@ -388,3 +443,66 @@ only at its end; `inner_pauses` says where.
 
 Built with [warsh-data](https://github.com/hBouanane/warsh-data).
 """
+
+
+def load_corrections(path: Optional[Path]) -> Dict[str, Any]:
+    """Verdicts from `judge`, turned into label fixes and drops.
+
+    Three outcomes, and the third is the interesting one.
+
+    A clip whose basmala was recited but is missing from the label gets the
+    basmala prepended -- 275 of the 286 openings checked. This is a wrong
+    label that no automatic filter can see: the match score strips diacritics
+    and compares skeletons, so an opening missing its whole first phrase
+    still scores 0.98.
+
+    A clip where the basmala is correctly absent needs nothing.
+
+    A clip flagged as having a stop inside it is *dropped*, not fixed. The
+    flag says the label is wrong -- it reads the junction as continuous where
+    the reciter stopped -- but not at which word, and a stop token put at a
+    guessed position would teach a stop that is not there. Twelve clips are
+    not worth the risk of inventing their labels.
+    """
+    out: Dict[str, Any] = {"basmala": set(), "drop": set()}
+    if not path or not Path(path).exists():
+        return out
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        sid = row.get("segment_id")
+        if not sid:
+            continue
+        if row.get("waqf"):
+            out["drop"].add(sid)
+        elif row.get("verdict") == "yes":
+            out["basmala"].add(sid)
+    return out
+
+
+def apply_correction(phonemes: str, segment_id: str,
+                     corrections: Dict[str, Any], pause: str = PAUSE) -> str:
+    """Prepend the basmala where it was recited but not labelled."""
+    from .phonemes import BASMALA_PHONEMES
+
+    if segment_id in corrections.get("basmala", ()):
+        return f"{BASMALA_PHONEMES} {pause} {phonemes}"
+    return phonemes
+
+
+def dropped(clip_ids: Sequence[str], corrections: Dict[str, Any],
+            drop_sources: Sequence[str] = ()) -> bool:
+    """Whether an example should be left out entirely.
+
+    ``drop_sources`` removes whole recordings. One is needed: a recording
+    filed under abdelmoujib-benkirane is in fact Aloyoon al-Koshi's voice,
+    found by comparing MFCC voiceprints -- 0.568 to Koshi against 0.888 and
+    up to Benkirane's own recordings, where the baseline between two
+    recordings of one reciter is 0.383. Koshi is in training and Benkirane is
+    the test set, so leaving it in would put a training voice in the test
+    set and flatter every score measured there.
+    """
+    if any(sid in corrections.get("drop", ()) for sid in clip_ids):
+        return True
+    return any(sid.rsplit("__", 1)[0] in set(drop_sources) for sid in clip_ids)
