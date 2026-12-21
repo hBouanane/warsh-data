@@ -784,8 +784,21 @@ class Checkpoints:
         kept = sorted(self.out_dir.glob("checkpoint-*"))
         return kept[-1] if kept else None
 
-    def push(self, vocab: Vocab, notes: str = "") -> Optional[str]:
-        """Publish the best checkpoint, weights and vocabulary only."""
+    def push(self, vocab: Vocab, notes: str = "",
+             all_kept: bool = True) -> Optional[str]:
+        """Publish the kept checkpoints: the best at the root, the rest beside it.
+
+        All of them, not only the best, because the best by validation PER is
+        not reliably the best to use -- PER on held-out reciters said 0.0083
+        while the join labels were wrong and a leading basmala was being
+        deleted. Having the runners-up means a later judgement can be made on
+        something other than the one number this run optimised.
+
+        Called after every improvement rather than at the end. A run on a
+        machine that can vanish -- a spot VM, a stockout on restart, a crash
+        at hour forty -- otherwise ends with nothing published at all, and the
+        docstring at the top of cloud/startup.sh claimed the opposite.
+        """
         if not self.repo_id or not self.best:
             return None
         from huggingface_hub import HfApi
@@ -804,6 +817,13 @@ class Checkpoints:
             # it, not for anyone downloading the model.
             ignore_patterns=["trainer_state.pt"],
             commit_message=f"step {step}, val PER {score:.4f}")
+        for other_score, other_step, other_path in (self.best[1:] if all_kept else []):
+            api.upload_folder(
+                folder_path=str(other_path), repo_id=self.repo_id,
+                path_in_repo=f"runner-up/step-{other_step}",
+                ignore_patterns=["trainer_state.pt"],
+                commit_message=f"runner-up: step {other_step}, "
+                               f"val PER {other_score:.4f}")
         return f"https://huggingface.co/{self.repo_id}"
 
 
@@ -1218,6 +1238,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--sort-by-length", action="store_true", default=True,
                         help="batch similar lengths together, capping peak memory")
     parser.add_argument("--eval-every", type=int, default=1000)
+    parser.add_argument("--eval-clips", type=int, default=2000,
+                        help="clips per validation pass (default: 2000). Was "
+                             "400, which is too few to tell a real change from "
+                             "noise: at a phone error around 1%%, 400 clips of "
+                             "roughly 60 phonemes hold a few hundred errors, "
+                             "and the run would chase their sampling noise")
     parser.add_argument("--log-every", type=int, default=50)
     parser.add_argument("--limit", type=int, default=0,
                         help="use only N training clips, for a smoke test")
@@ -1494,7 +1520,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     }, step=step)
 
                 if args.eval_every and step % args.eval_every == 0:
-                    scores = evaluate(model, val_loader, vocab, device, 400)
+                    scores = evaluate(model, val_loader, vocab, device,
+                                      args.eval_clips)
                     saved = checkpoints.save(model, vocab, step, scores["per"],
                                              optimizer, schedule, scaler,
                                              epoch, batch=i + 1,
@@ -1506,6 +1533,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     tracker.log({"val/per": scores["per"],
                                  "val/best_per": checkpoints.best_score},
                                 step=step)
+                    # Published as the run goes, not at the end: a spot VM can
+                    # vanish, a restart can hit a stockout, and a crash at hour
+                    # forty would otherwise leave nothing on the Hub at all.
+                    if saved and args.push:
+                        try:
+                            checkpoints.push(
+                                vocab, notes=f"Trained from `{args.model}`.")
+                        except Exception as exc:
+                            print(f"  (push failed: {exc})", flush=True)
 
         scores = evaluate(model, val_loader, vocab, device)
         # Epoch finished, so the next one starts from its own beginning.
