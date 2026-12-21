@@ -132,3 +132,59 @@ def test_stopping_with_the_ending_still_sounded_is_reported():
     assert word_verdict(want, "rˤ a bb u k |".split())[0] == "ok"
     # And a word whose reference form is already pausal cannot trigger it.
     assert word_verdict("rˤ a bb a k".split(), "rˤ a bb a k |".split())[0] == "ok"
+
+
+def test_a_stop_before_a_word_says_nothing_about_that_word():
+    """Found by reciting into the UI: a pause mid-ayah flagged the word that
+    came *after* it as "stopped here without dropping the ending", when its
+    ending had not been reached yet. The reciter paused and then said the
+    word, which is not an error of any kind.
+    """
+    assert word_verdict("j a d a j h i".split(),
+                        "| j a d a j h i".split()) == ("ok", "")
+
+
+def test_the_stop_lands_on_the_word_it_follows():
+    """The same line that invented the false alarm also hid the real error:
+    the stop was attributed forward, so the word actually stopped on was
+    judged as though no stop had been heard, and its sounded ending passed.
+    One false alarm and one miss from one misplaced token.
+    """
+    words = [{"text": "bajna", "phonemes": "b a j n a"},
+             {"text": "jadajhi", "phonemes": "j a d a j h i"}]
+
+    stopped = judge_words(words, "b a j n a | j a d a j h i")
+    assert stopped[0]["heard"] == "b a j n a |"
+    assert stopped[0]["verdict"] == "minor"
+    assert stopped[0]["detail"] == "stopped here without dropping the ending"
+    # The word after the pause is untouched by it.
+    assert stopped[1]["heard"] == "j a d a j h i"
+    assert stopped[1]["verdict"] == "ok"
+
+    # The same stop with the ending correctly dropped is correct reading,
+    # and still lands on the word it follows.
+    pausal = judge_words(words, "b a j n | j a d a j h i")
+    assert pausal[0]["heard"] == "b a j n |"
+    assert [w["verdict"] for w in pausal] == ["ok", "ok"]
+
+
+def test_several_stops_each_land_on_their_own_word():
+    """A reciter revising from memory stops often. Every stop has to find its
+    own word, or one pause shifts the rest of the ayah."""
+    words = [{"text": "one", "phonemes": "b a"},
+             {"text": "two", "phonemes": "d a"},
+             {"text": "three", "phonemes": "k a"}]
+    judged = judge_words(words, "b a | d a | k a |")
+    assert [w["heard"] for w in judged] == ["b a |", "d a |", "k a |"]
+    # Each stopped on a sounded ending, so each is reported -- none shifted.
+    assert [w["verdict"] for w in judged] == ["minor"] * 3
+
+
+def test_an_added_sound_still_goes_to_the_word_it_precedes():
+    """Only the stop moves backward. An inserted phoneme belongs where it was
+    said, and routing everything backward would misattribute real errors."""
+    words = [{"text": "one", "phonemes": "b a"},
+             {"text": "two", "phonemes": "d a"}]
+    judged = judge_words(words, "b a ʔ d a")
+    assert judged[1]["heard"] == "ʔ d a"
+    assert judged[1]["verdict"] == "wrong"

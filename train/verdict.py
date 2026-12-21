@@ -142,6 +142,22 @@ def _only_final_nasal(want: Sequence[str], got: Sequence[str]) -> bool:
     return want[-1] in NASALS
 
 
+def _stops_after(heard: Sequence[str]) -> bool:
+    """Whether the stop falls at the *end* of this word.
+
+    Position is the whole question. A stop before a word says nothing about
+    that word -- the reciter paused and then said it, which is not an error
+    of any kind -- while a stop after it decides whether its ending should
+    have been dropped. Asking only whether a stop appears anywhere read a
+    leading one as a trailing one: it reported "stopped here without dropping
+    the ending" on the word *after* the pause, whose ending had not been
+    reached, and passed the word actually stopped on as correct. One false
+    alarm and one miss from the same line.
+    """
+    tokens = list(heard)
+    return bool(tokens) and tokens[-1] == PAUSE
+
+
 def _pausal(expected: Sequence[str], heard: Sequence[str]) -> bool:
     """Whether the word is the expected one said in its pausal form.
 
@@ -150,7 +166,7 @@ def _pausal(expected: Sequence[str], heard: Sequence[str]) -> bool:
     missing vowel, and it is only correct where a stop was actually heard --
     which is the one thing the stop token is good for.
     """
-    if PAUSE not in list(heard):
+    if not _stops_after(heard):
         return False
     want, got = fold(expected), fold(heard)
     return bool(want) and want[-1] in VOWELS and got == want[:-1]
@@ -168,7 +184,7 @@ def _stopped_on_a_vowel(expected: Sequence[str], heard: Sequence[str]) -> bool:
     continuous form ends in a short vowel. The last word of a recitation is
     already in its pausal form, so it cannot match.
     """
-    if PAUSE not in list(heard):
+    if not _stops_after(heard):
         return False
     want, got = fold(expected), fold(heard)
     return bool(want) and want[-1] in VOWELS and got == want
@@ -238,10 +254,18 @@ def judge_words(words: Sequence[Dict[str, str]], heard: str,
                 if i2 - 1 < len(mapped):
                     mapped[i2 - 1].append(extra)
         elif tag == "insert":
-            if i1 < len(mapped):
-                mapped[i1] = list(range(j1, j2)) + mapped[i1]
-            else:
-                trailing += list(range(j1, j2))
+            # A stop goes to the word it follows, every other inserted sound
+            # to the word it precedes. An added phoneme belongs where it was
+            # said, but a stop is a boundary: it marks the end of the word
+            # just finished, and attaching it forward both invents an error
+            # on the next word and hides the real one on the last.
+            for idx in range(j1, j2):
+                if got[idx] == PAUSE and i1 > 0:
+                    mapped[i1 - 1].append(idx)
+                elif i1 < len(mapped):
+                    mapped[i1].insert(0, idx)
+                else:
+                    trailing.append(idx)
     if trailing and mapped:
         mapped[-1] += trailing
 
