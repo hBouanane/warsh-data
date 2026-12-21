@@ -50,7 +50,13 @@ import openend as O
 from predict import load_model
 from warshdata.phonemes import PhonemeIndex
 
-OUT = Path("out/dataset5/cuts.jsonl")
+# Where the labels are, which is not the same place on every machine: the
+# machine that builds them has out/dataset5, the machine that trains has
+# whatever pull-dataset wrote to. Hardcoding the first meant the cloud run
+# looked for spans.jsonl in a directory that does not exist there, reported
+# it could not place a cut, and training went ahead with none.
+DATA = Path(os.environ.get("WARSH_DATA", "out/dataset5"))
+OUT = DATA / "cuts.jsonl"
 SOURCES = Path(os.environ.get("WARSH_FLAC", "D:/projects/warsh-flac"))
 WANTED = int(sys.argv[1]) if len(sys.argv) > 1 else 20000
 DEVICE = sys.argv[2] if len(sys.argv) > 2 else "cuda"
@@ -60,7 +66,7 @@ TAIL = (0.25, 0.9)
 
 def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8")
-    data = OUT.parent
+    data = DATA
     # Beside the labels on a fresh machine, in out/ on the one that built
     # them. Reading only the first was a FileNotFoundError on whichever
     # machine was not the one it was written for.

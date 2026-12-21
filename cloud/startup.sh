@@ -221,7 +221,8 @@ fi
 # has every recording, where a laptop may hold a subset and would silently
 # give cuts from some reciters and not others.
 if [ ! -f "$WORK/dataset/cuts.jsonl" ]; then
-  WARSH_FLAC="$WORK/flac" python train/build_cuts.py "${CUTS:-20000}" cuda \
+  WARSH_FLAC="$WORK/flac" WARSH_DATA="$WORK/dataset" \
+    python train/build_cuts.py "${CUTS:-20000}" cuda 8 \
     || echo "cut building failed; training will run without them"
 fi
 
