@@ -363,6 +363,7 @@ PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Warsh check</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Amiri+Quran&family=Amiri&display=swap">
 <style>
  :root { color-scheme: light dark; --line: rgba(128,128,128,.3);
          --dim: rgba(128,128,128,.95); --bad: #dc2626; --ok: #16a34a;
@@ -384,6 +385,49 @@ PAGE = r"""<!doctype html>
  .card { border: 1px solid var(--line); border-radius: 10px; padding: 1rem;
          margin-top: 1rem; }
  .ar { font-size: 1.6rem; line-height: 2.2; }
+ /* The page of a mushaf, as closely as a browser gets: the reciter is
+    reading, and a word they cannot find on the page is a word they cannot
+    fix. Highlighting sits on the text itself rather than in a table beside
+    it, so the error is where the eye already is. */
+ .mushaf { direction: rtl; text-align: right; padding: 1rem .9rem;
+           border-radius: .75rem; border: 1px solid var(--line);
+           font-family: 'Amiri Quran', 'Amiri', 'Noto Naskh Arabic',
+                        'Scheherazade New', serif;
+           font-size: clamp(22px, 6.5vw, 34px); line-height: 2.6;
+           word-spacing: .08em; }
+ .mushaf .w { padding: 0 .1em; border-radius: .25em; white-space: nowrap;
+              cursor: default; }
+ .mushaf .w.wrong { background: #fcebeb; color: #a32d2d; cursor: pointer; }
+ .mushaf .w.minor { background: #faeeda; color: #854f0b; cursor: pointer; }
+ /* The badge carries the number of the card below, so a flagged word in the
+    middle of a page can be looked up without hunting. */
+ .mushaf .num { font-family: system-ui, sans-serif; font-size: .4em;
+                font-weight: 700; vertical-align: super; color: #fff;
+                background: #a32d2d; border-radius: 9px; padding: 0 .45em;
+                margin: 0 .1em; }
+ .mushaf .num.minor { background: #854f0b; }
+ .mushaf .tag { font-family: system-ui, sans-serif; font-size: .36em;
+                vertical-align: super; color: #5f5e5a; background: #f1efe8;
+                border-radius: 8px; padding: .1em .45em; margin: 0 .14em;
+                white-space: nowrap; }
+ /* The ayah number, in the circle the mushaf puts it in. */
+ .mushaf .ayah { color: #0f6e56; padding: 0 .15em; }
+ .mushaf .surah { display: block; height: .5em; }
+ /* The same badge in the table below, where it is read at body size
+    rather than superscripted over Arabic. */
+ table .num { font-family: system-ui, sans-serif; font-size: .7rem;
+              font-weight: 700; color: #fff; background: #a32d2d;
+              border-radius: 9px; padding: .05rem .4rem; }
+ table .num.minor { background: #854f0b; }
+ .legend { font-size: .75rem; color: var(--dim); margin: .5rem .1rem 0;
+           display: flex; flex-wrap: wrap; gap: .5rem .9rem; }
+ .legend i { font-style: normal; padding: 0 .3em; border-radius: .25em; }
+ @media (prefers-color-scheme: dark) {
+   .mushaf .w.wrong { background: #4a1d1d; color: #ffb4b4; }
+   .mushaf .w.minor { background: #4a3410; color: #ffd79a; }
+   .mushaf .tag { background: #2a2a2a; color: #b5b5b5; }
+   .mushaf .ayah { color: #4cc8a4; }
+ }
  .row { display: flex; gap: .7rem; margin: .45rem 0; align-items: baseline; }
  .row b { flex: 0 0 4.5rem; font-size: .72rem; text-transform: uppercase;
           letter-spacing: .06em; color: var(--dim); font-weight: 600; }
@@ -493,7 +537,7 @@ async function preview() {
     ? `<p class="err">${r.error}</p>`
     : `<div class="card"><div class="hint">what you are about to recite
          &mdash; ${r.words} words</div>
-       <div class="ar" dir="rtl" lang="ar">${r.arabic}</div></div>`;
+       <div class="mushaf" lang="ar">${r.arabic}</div></div>`;
 }
 for (const id of ['surah', 'from', 'to']) $(id).onchange = syncRef;
 $('ref').onchange = preview;
@@ -663,6 +707,68 @@ function play(start, end) {
   a.play();
 }
 
+const AR_DIGITS = ['\u0660','\u0661','\u0662','\u0663','\u0664',
+                   '\u0665','\u0666','\u0667','\u0668','\u0669'];
+
+function arabicNum(n) {
+  return String(n).split('').map((d) => AR_DIGITS[+d] || d).join('');
+}
+
+function esc(t) {
+  return String(t == null ? '' : t)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+// The ayah as the reciter sees it, with the flags on the words themselves.
+// judge_words gives a flat list; the mushaf needs it grouped, so the ayah
+// number goes in wherever the next word belongs to a different ayah.
+function mushafHTML(judged) {
+  const parts = [];
+  const fixes = [];
+
+  judged.forEach((w, i) => {
+    const at = String(w.ref || '::').split(':');
+    const sura = at[0], ayah = at[1];
+    const next = judged[i + 1];
+    const to = next ? String(next.ref || '::').split(':') : null;
+
+    if (i > 0) {
+      const was = String(judged[i - 1].ref || '::').split(':')[0];
+      if (was !== sura) parts.push('<span class="surah"></span>');
+    }
+
+    let badge = '';
+    if (w.verdict !== 'ok') {
+      fixes.push(w);
+      badge = `<span class="num ${w.verdict}">${fixes.length}</span>`;
+    }
+
+    const can = (w.start !== undefined);
+    const tip = [w.ref, w.detail].filter(Boolean).join(' \u2014 ');
+    parts.push(`<span class="w ${w.verdict === 'ok' ? '' : w.verdict}"`
+      + ` title="${esc(tip)}"`
+      + (can ? ` onclick="play(${w.start},${w.end})"` : '')
+      + `>${esc(w.text)}</span>${badge}`);
+
+    // A stop the reciter took correctly is worth showing and worth not
+    // counting: pausing for breath is permitted anywhere, and the only
+    // thing wrong with a stop is keeping the ending sounded, which comes
+    // through as a flag on the word instead.
+    if (w.verdict === 'ok' && /\|\s*$/.test(w.heard || '')) {
+      parts.push('<span class="tag" title="you stopped here'
+        + ' \u2014 correct, the ending was dropped">\u0648\u0642\u0641</span>');
+    }
+
+    if (!to || to[1] !== ayah || to[0] !== sura) {
+      parts.push(`<span class="ayah">\u06DD${arabicNum(ayah)}</span>`);
+    }
+    parts.push(' ');
+  });
+
+  return { html: parts.join(''), fixes: fixes };
+}
+
 function wordHTML(w, i) {
   const cls = w.verdict === 'ok' ? '' : w.verdict;
   const can = (w.start !== undefined);
@@ -682,29 +788,35 @@ function draw(d) {
     const s = d.summary;
     const clean = s.wrong === 0;
     html += `<div class="summary ${clean ? 'clean' : 'flagged'}">${s.line}</div>`;
-    html += `<div class="ar" dir="rtl" lang="ar">${
-      d.judged.map(wordHTML).join(' ')}</div>`;
+    const page = mushafHTML(d.judged);
+    html += `<div class="mushaf" lang="ar">${page.html}</div>`;
+    html += `<div class="legend">
+      <span><i style="background:#fcebeb;color:#a32d2d">&#1603;&#1604;&#1605;&#1577;</i> a different word</span>
+      <span><i style="background:#faeeda;color:#854f0b">&#1603;&#1604;&#1605;&#1577;</i> madd, tanween or the ending</span>
+      <span><i style="background:#f1efe8;color:#5f5e5a">&#1608;&#1602;&#1601;</i> you stopped here &mdash; fine, not counted</span>
+      <span>numbers point to the details below</span>
+      </div>`;
     html += `<div class="hint">
       ${s.wrong} word(s) differ &middot; ${s.madd} differ on madd or tanween only
       &middot; ${s.words - s.wrong - s.madd} exact.
       Click any marked word to hear what you said there.</div>`;
-    const detail = d.judged.filter((w) => w.verdict !== 'ok');
-    if (detail.length) {
-      html += '<details><summary>what differed, word by word</summary><table>';
-      for (const w of detail) {
-        html += `<tr><td class="ar2" dir="rtl">${w.text}</td>
+    if (page.fixes.length) {
+      html += '<details open><summary>what differed, word by word</summary><table>';
+      page.fixes.forEach((w, n) => {
+        html += `<tr><td><span class="num ${w.verdict}">${n + 1}</span></td>
+          <td class="ar2" dir="rtl">${esc(w.text)}</td>
           <td class="tag ${w.verdict}">${w.verdict}</td>
-          <td class="hint">${w.detail}</td>
-          <td class="ph">expected <b>${w.expected}</b><br>heard <b>${
-            w.heard || '(nothing)'}</b></td>
+          <td class="hint">${esc(w.detail)}</td>
+          <td class="ph">expected <b>${esc(w.expected)}</b><br>heard <b>${
+            esc(w.heard) || '(nothing)'}</b></td>
           <td>${w.start !== undefined
             ? `<button onclick="play(${w.start},${w.end})">play</button>` : ''}</td>
         </tr>`;
-      }
+      });
       html += '</table></details>';
     }
   } else if (d.arabic) {
-    html += `<div class="ar" dir="rtl" lang="ar">${d.arabic}</div>`;
+    html += `<div class="mushaf" lang="ar">${esc(d.arabic)}</div>`;
   }
 
   html += `<details><summary>phonemes</summary>
