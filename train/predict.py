@@ -368,7 +368,24 @@ def _quran_text():
     return _TEXT
 
 
+def _printable_output() -> None:
+    """Let the console take IPA.
+
+    Every phoneme this prints is IPA, and a Windows console still defaults to
+    cp1252, which has no glottal stop. The transcript reached the screen and
+    died on the way out -- a run that worked, reported as a crash. Replacing
+    the unencodable character would be worse than fixing the encoding: the
+    phoneme you cannot see is usually the one you were looking for.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except (AttributeError, OSError):
+            pass
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    _printable_output()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True,
                         help="checkpoint directory or Hugging Face repo id")
