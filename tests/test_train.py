@@ -780,3 +780,68 @@ def test_one_rate_unless_asked():
         opt = build_optimizer(model, lr=5e-5, adam8bit=False,
                               encoder_lr=encoder_lr)
         assert len(opt.param_groups) == 1
+
+
+def test_the_encoder_ramp_catches_up_with_the_head():
+    """A longer encoder warmup closes the gap instead of holding it: the two
+    groups are far apart early, equal at the peak, and decay together."""
+    import torch
+
+    class Tiny(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.encoder = torch.nn.Linear(4, 4)
+            self.lm_head = torch.nn.Linear(4, 3)
+
+    opt = train_ctc.build_optimizer(Tiny(), lr=5e-5, adam8bit=False,
+                                    split=True)
+    assert len(opt.param_groups) == 2
+    schedule = train_ctc.build_schedule(opt, warmup=100, steps=1000,
+                                        encoder_warmup=400)
+
+    seen = []
+    for _ in range(1000):
+        seen.append([g["lr"] for g in opt.param_groups])
+        schedule.step()
+
+    # Early, while the head's first gradients are nearly random, the encoder
+    # is held to a quarter of the head's rate.
+    assert seen[100][0] == pytest.approx(5e-5)
+    assert seen[100][1] == pytest.approx(5e-5 * 0.25)
+    # They meet, and from there they are the same rate for the rest of the
+    # run -- the encoder never overtakes the head, which an unbounded ramp
+    # would let it do once the head starts decaying.
+    met = next(i for i, (h, e) in enumerate(seen) if i and h == e)
+    assert 0 < met < 400
+    for head, enc in seen[met:]:
+        assert head == pytest.approx(enc)
+    assert max(e for _h, e in seen) <= max(h for h, _e in seen)
+    # Both decay to zero by the end rather than stopping partway.
+    assert seen[999][0] == pytest.approx(5e-5 * 1 / 900, abs=1e-8)
+
+
+def test_copies_of_a_cut_clip_cut_at_different_words():
+    """--cut-repeats must spend different stored cut points, not re-roll the
+    same one by chance."""
+    import dataclasses
+    import random
+
+    clip = train_ctc.Clip(
+        example_id="x", segment_ids=["x"], source_id="s", reciter_slug="r",
+        seconds=4.0, phonemes="a b c d e f g h",
+        cut_options=[(1.0, 2), (2.0, 4), (3.0, 6)])
+
+    picked = set()
+    for i in range(3):
+        copy = dataclasses.replace(clip, cut_pick=i)
+        out = train_ctc._choose_cut(copy, random.Random(0))
+        picked.add(out.cut_seconds)
+    assert picked == {1.0, 2.0, 3.0}
+
+    # More copies than cut points wrap rather than crash.
+    extra = dataclasses.replace(clip, cut_pick=4)
+    assert train_ctc._choose_cut(extra, random.Random(0)).cut_seconds == 2.0
+
+    # Unpinned still draws at random, as it does for a one-epoch-per-clip run.
+    assert train_ctc._choose_cut(clip, random.Random(1)).cut_seconds in (
+        1.0, 2.0, 3.0)

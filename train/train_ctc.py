@@ -177,6 +177,10 @@ class Clip:
     #: loader draws a different one each epoch rather than repeating a single
     #: cut three times. Same GPU hour, six times the variety.
     cut_options: List[tuple] = field(default_factory=list)
+    #: Which stored cut point this copy takes. None draws at random;
+    #: set, it pins the copy to one, so k copies of a clip cut at k
+    #: different words instead of colliding by chance.
+    cut_pick: int = None
 
 
 def read_examples(path: Path, max_seconds: float = 30.0) -> List[Clip]:
@@ -446,7 +450,11 @@ def _choose_cut(clip: Clip, rng: random.Random) -> Clip:
     if not clip.cut_options:
         return clip
 
-    seconds, tokens = clip.cut_options[rng.randrange(len(clip.cut_options))]
+    if clip.cut_pick is None:
+        pick = rng.randrange(len(clip.cut_options))
+    else:
+        pick = clip.cut_pick % len(clip.cut_options)
+    seconds, tokens = clip.cut_options[pick]
     words = clip.phonemes.split()
     kept = [t for t in words if t != PAUSE][:tokens]
     stopped = rng.random() < 0.5
@@ -454,7 +462,8 @@ def _choose_cut(clip: Clip, rng: random.Random) -> Clip:
     return dataclasses.replace(
         clip,
         phonemes=" ".join(kept + ([PAUSE] if stopped else [])),
-        cut_seconds=seconds, tail_seconds=tail, cut_options=[])
+        cut_seconds=seconds, tail_seconds=tail, cut_options=[],
+        cut_pick=None)
 
 
 class CorpusDataset:
@@ -935,7 +944,7 @@ def head_and_encoder(model):
 
 
 def build_optimizer(model, lr: float, adam8bit: bool,
-                    encoder_lr: float = None):
+                    encoder_lr: float = None, split: bool = False):
     """AdamW, in 8 bits where asked for and available.
 
     AdamW keeps two fp32 moments per parameter, so a 580M-parameter encoder
@@ -955,15 +964,19 @@ def build_optimizer(model, lr: float, adam8bit: bool,
     """
     import torch
 
-    if encoder_lr is None or encoder_lr == lr:
+    if encoder_lr is None:
+        encoder_lr = lr
+    if encoder_lr == lr and not split:
         groups = model.parameters()
     else:
         head, encoder = head_and_encoder(model)
         groups = [{"params": head, "lr": lr},
                   {"params": encoder, "lr": encoder_lr}]
+        gap = (f", {lr / encoder_lr:.0f}x apart" if encoder_lr != lr
+               else " (same rate, separate ramps)")
         print(f"learning rate: {lr:g} on {len(head)} head tensor(s), "
-              f"{encoder_lr:g} on {len(encoder)} carried over "
-              f"({lr / encoder_lr:.0f}x)", flush=True)
+              f"{encoder_lr:g} on {len(encoder)} carried over{gap}",
+              flush=True)
 
     if adam8bit:
         try:
@@ -975,6 +988,48 @@ def build_optimizer(model, lr: float, adam8bit: bool,
             print("bitsandbytes not installed; using fp32 AdamW "
                   "(pip install bitsandbytes)", flush=True)
     return torch.optim.AdamW(groups, lr=lr, weight_decay=0.01)
+
+
+def build_schedule(optimizer, warmup: int, steps: int,
+                   encoder_warmup: int = None):
+    """Linear warmup then linear decay, over a longer ramp for the weights
+    carried over where asked.
+
+    A fresh head and a trained encoder want very different rates for the
+    opening few hundred steps, and the same rate thereafter: the gap exists
+    because the head's first gradients are nearly random, and that reason
+    expires once the head is sane. Holding the gap for the whole run would
+    instead leave the encoder trained at a fraction of the rate throughout,
+    which is not what it is for. A longer ramp on the encoder closes it --
+    the two groups meet at the peak and decay together from there.
+    """
+    import torch
+
+    def ramp(length: int):
+        def scale(step: int) -> float:
+            if length and step < length:
+                return step / max(1, length)
+            return max(0.0, (steps - step) / max(1, steps - length))
+        return scale
+
+    if encoder_warmup is None or len(optimizer.param_groups) < 2:
+        return torch.optim.lr_scheduler.LambdaLR(optimizer, ramp(warmup))
+
+    head = ramp(warmup)
+    slow = ramp(encoder_warmup)
+
+    def encoder(step: int) -> float:
+        # The lower of its own ramp and the head's curve. Taking the ramp
+        # alone would let the two cross: the head begins decaying at the end
+        # of its short warmup while the encoder is still climbing, so the
+        # encoder would peak above it and stay above for the rest of the run
+        # -- the carried-over weights trained harder than the new head, which
+        # is the opposite of the point. Bounded by the head's curve it rises
+        # until it meets it and follows it from there.
+        return min(slow(step), head(step))
+
+    # head first, encoder second -- the order build_optimizer builds them in.
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, [head, encoder])
 
 
 def build_model(vocab: Vocab, model_id: str, early_head_layer: int,
@@ -1278,6 +1333,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--accum", type=int, default=4)
     parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--cut-repeats", type=int, default=1,
+                        help="copies of each cut clip per epoch, each pinned "
+                             "to a different stored word end. Default 1, one "
+                             "cut point a clip an epoch")
+    parser.add_argument("--encoder-warmup", type=int, default=None,
+                        help="warmup length for the weights carried over from "
+                             "--model, when it should ramp for longer than "
+                             "--warmup and meet --lr afterwards")
     parser.add_argument("--encoder-lr", type=float, default=None,
                         help="learning rate for the weights carried over from "
                              "--model, when it should be lower than --lr "
@@ -1365,10 +1428,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     cuts = data / "cuts.jsonl"
     if cuts.exists():
         extra = read_examples(cuts, args.max_seconds)
+        # Each cut clip stores every safe word end the aligner found, around
+        # five of them. One copy uses one of those per epoch, so a short run
+        # leaves most of them unseen; a copy per cut point, each pinned to a
+        # different one, spends them all within the epoch instead.
+        if args.cut_repeats > 1:
+            spread = []
+            for clip in extra:
+                have = max(1, len(clip.cut_options))
+                picks = min(args.cut_repeats, have)
+                # Spread across the clip rather than taking the first few. A
+                # clip with twelve safe word ends and five copies should cut
+                # early, middle and late, not five times in its opening -- the
+                # options are ordered by position, so the first k cluster at
+                # the start and the model would see the tail of such clips
+                # only in the rare epoch that drew it.
+                spread += [dataclasses.replace(clip, cut_pick=i * have // picks)
+                           for i in range(picks)]
+            extra = spread
         stopped = sum(1 for c in extra if c.tail_seconds > 0)
         train_clips += extra
+        points = sum(len(c.cut_options) for c in extra)
         print(f"cuts : {len(extra)} clips that stop mid-phrase "
               f"({stopped} of them on a sounded ending, with the stop token)")
+        if args.cut_repeats > 1:
+            print(f"       {args.cut_repeats} copies a clip, each pinned to a "
+                  f"different word end", flush=True)
+        del points
 
     if args.limit:
         train_clips = train_clips[: args.limit]
@@ -1438,8 +1524,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     steps = max(1, len(train_loader) // args.accum) * args.epochs
     optimizer = build_optimizer(model, args.lr, args.adam8bit,
-                                args.encoder_lr)
-    schedule = get_linear_schedule_with_warmup(optimizer, args.warmup, steps)
+                                args.encoder_lr,
+                                split=args.encoder_warmup is not None)
+    schedule = build_schedule(optimizer, args.warmup, steps,
+                              args.encoder_warmup)
     tracker = Tracker(
         project=args.wandb, name=args.run_name,
         config={k: v for k, v in vars(args).items() if k != "wandb"},
