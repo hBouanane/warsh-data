@@ -80,6 +80,16 @@ fi
 # into an immediate exit -- which is how the first boot died before installing
 # anything at all.
 export HOME="${HOME:-/root}"
+
+# No progress bars. Google's metadata script runner reads this script's output
+# with a line scanner, and a tqdm bar is one enormous line -- it writes a
+# carriage return per update and never a newline. The 22 GB download overran
+# that buffer and the runner killed the script outright, at 1,216 files of
+# 1,494, with "bufio.Scanner: token too long" and exit status 120. Nothing
+# about it looked like a crash from the log: the last line was a successful
+# login, and the machine simply sat there.
+export HF_HUB_DISABLE_PROGRESS_BARS=1
+export TQDM_DISABLE=1
 export PATH="$HOME/.local/bin:$PATH"
 if ! command -v uv >/dev/null; then
   curl -LsSf https://astral.sh/uv/install.sh | sh
