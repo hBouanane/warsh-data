@@ -144,7 +144,11 @@ cd "$WORK/warsh-data"
 # Fetched rather than rebuilt: the splits are 11 MB of parquet against thirty
 # minutes of manifest reading and phonemising, and a spot VM may do this
 # several times.
-if [ ! -f "$WORK/dataset/train.jsonl" ]; then
+# The index as well as the labels: build_cuts needs it to turn a clip's word
+# range into a span query, and a machine that pulled the labels before it was
+# published has everything except that one file.
+if [ ! -f "$WORK/dataset/train.jsonl" ] || \
+   [ ! -f "$WORK/dataset/phoneme_index.json" ]; then
   warsh-data pull-dataset "$DATASET_REPO" -o "$WORK/dataset"
 fi
 
