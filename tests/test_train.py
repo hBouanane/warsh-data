@@ -738,3 +738,45 @@ def test_a_cut_clip_stops_somewhere_different_each_epoch():
         assert got.phonemes.endswith("|") == (got.tail_seconds > 0)
         assert got.cut_options == []
     assert len(seen) >= 5
+
+
+def test_encoder_moves_slower_than_a_fresh_head():
+    """--encoder-lr splits the parameters, and warmup scales both groups."""
+    import torch
+    from transformers import get_linear_schedule_with_warmup
+    build_optimizer = train_ctc.build_optimizer
+    head_and_encoder = train_ctc.head_and_encoder
+
+    class Tiny(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.encoder = torch.nn.Linear(4, 4)
+            self.lm_head = torch.nn.Linear(4, 3)
+
+    model = Tiny()
+    head, encoder = head_and_encoder(model)
+    assert len(head) == 2 and len(encoder) == 2
+
+    opt = build_optimizer(model, lr=5e-5, adam8bit=False, encoder_lr=1e-5)
+    assert [g["lr"] for g in opt.param_groups] == [5e-5, 1e-5]
+
+    # The warmup lambda multiplies each group's own initial_lr, so the 5x
+    # gap survives the ramp instead of collapsing to one rate.
+    schedule = get_linear_schedule_with_warmup(opt, 10, 100)
+    for _ in range(5):
+        schedule.step()
+    ramped = [g["lr"] for g in opt.param_groups]
+    assert ramped[0] == pytest.approx(5e-5 * 0.5)
+    assert ramped[1] == pytest.approx(1e-5 * 0.5)
+
+
+def test_one_rate_unless_asked():
+    """Without --encoder-lr nothing changes: a single group, as before."""
+    import torch
+    build_optimizer = train_ctc.build_optimizer
+
+    model = torch.nn.Linear(4, 4)
+    for encoder_lr in (None, 5e-5):
+        opt = build_optimizer(model, lr=5e-5, adam8bit=False,
+                              encoder_lr=encoder_lr)
+        assert len(opt.param_groups) == 1

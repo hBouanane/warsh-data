@@ -917,7 +917,25 @@ Built with [warsh-data](https://github.com/hBouanane/warsh-data).
 # Training
 
 
-def build_optimizer(model, lr: float, adam8bit: bool):
+#: The output layers, which a warm start reinitialises. Everything else --
+#: encoder, adapter, feature extractor -- comes from the checkpoint already
+#: trained.
+HEAD_PREFIXES = ("lm_head", "early_head")
+
+
+def head_and_encoder(model):
+    """Split the parameters into the new output layers and the rest."""
+    head, encoder = [], []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        target = head if name.startswith(HEAD_PREFIXES) else encoder
+        target.append(param)
+    return head, encoder
+
+
+def build_optimizer(model, lr: float, adam8bit: bool,
+                    encoder_lr: float = None):
     """AdamW, in 8 bits where asked for and available.
 
     AdamW keeps two fp32 moments per parameter, so a 580M-parameter encoder
@@ -925,20 +943,38 @@ def build_optimizer(model, lr: float, adam8bit: bool):
     2.3 GB of gradients -- 9.2 GB before a single activation, against the
     ~15 GB a Colab T4 actually offers. Quantising the moments to 8 bits takes
     that 4.6 GB to about 1.2 and changes the result very little.
+
+    With encoder_lr the trained weights move slower than the new head. On a
+    warm start the head begins as noise, so it needs a large step, while the
+    encoder already holds everything the previous run learned and a step that
+    suits the head unlearns it -- the head's opening gradients are nearly
+    random, and at one shared rate they are applied to the encoder at full
+    strength. Warmup does not fix this: it scales both groups together, so
+    the ratio between them is whatever it was. One rate for two groups that
+    start in such different places is the thing being corrected here.
     """
     import torch
+
+    if encoder_lr is None or encoder_lr == lr:
+        groups = model.parameters()
+    else:
+        head, encoder = head_and_encoder(model)
+        groups = [{"params": head, "lr": lr},
+                  {"params": encoder, "lr": encoder_lr}]
+        print(f"learning rate: {lr:g} on {len(head)} head tensor(s), "
+              f"{encoder_lr:g} on {len(encoder)} carried over "
+              f"({lr / encoder_lr:.0f}x)", flush=True)
 
     if adam8bit:
         try:
             import bitsandbytes as bnb
 
             print("optimiser: 8-bit AdamW")
-            return bnb.optim.AdamW8bit(model.parameters(), lr=lr,
-                                       weight_decay=0.01)
+            return bnb.optim.AdamW8bit(groups, lr=lr, weight_decay=0.01)
         except ImportError:
             print("bitsandbytes not installed; using fp32 AdamW "
                   "(pip install bitsandbytes)", flush=True)
-    return torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
+    return torch.optim.AdamW(groups, lr=lr, weight_decay=0.01)
 
 
 def build_model(vocab: Vocab, model_id: str, early_head_layer: int,
@@ -1242,6 +1278,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--accum", type=int, default=4)
     parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--encoder-lr", type=float, default=None,
+                        help="learning rate for the weights carried over from "
+                             "--model, when it should be lower than --lr "
+                             "(which then applies to the new head alone). "
+                             "Default: one rate for everything")
     parser.add_argument("--warmup", type=int, default=500)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--max-seconds", type=float, default=30.0,
@@ -1396,7 +1437,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
               f"({how})", flush=True)
 
     steps = max(1, len(train_loader) // args.accum) * args.epochs
-    optimizer = build_optimizer(model, args.lr, args.adam8bit)
+    optimizer = build_optimizer(model, args.lr, args.adam8bit,
+                                args.encoder_lr)
     schedule = get_linear_schedule_with_warmup(optimizer, args.warmup, steps)
     tracker = Tracker(
         project=args.wandb, name=args.run_name,
