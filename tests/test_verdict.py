@@ -246,3 +246,36 @@ def test_a_word_with_a_hamza_of_its_own_keeps_being_judged_after_a_stop():
              {"text": "two", "phonemes": "ʔ a ħ a d"}]
     assert judge_words(words, "b a | ʔ a ħ a d")[1]["verdict"] == "ok"
     assert judge_words(words, "b a | ħ a d")[1]["verdict"] == "wrong"
+
+
+def test_a_stop_may_drop_the_tanween_and_the_wasl_vowel_together():
+    """Surah 112 read into its second ayah carries the tanween and then the
+    kasra that joins it: ``ahadu-ni-llahu``. A reciter who stops at the ayah
+    end says ``ahad`` -- three tokens gone, with qalqalah on the daal -- and
+    _pausal, which compared against one dropped vowel only, called a correct
+    stop a different word.
+    """
+    want = "ʔ a ħ a d u n i".split()
+    assert word_verdict(want, "ʔ a ħ a d Q |".split()) == ("ok", "")
+    # Read on, the full ending is there and is also correct.
+    assert word_verdict(want, "ʔ a ħ a d u n i".split()) == ("ok", "")
+    # Stopped with the ending still sounded is the one thing to report.
+    assert word_verdict(want, "ʔ a ħ a d u n i |".split()) == (
+        "minor", "stopped here without dropping the ending")
+
+
+def test_a_dropped_tanween_is_judged_by_whether_a_stop_was_heard():
+    """The detail always said "correct at a stop" without being able to see
+    one. It can now, so the claim is checked instead of assumed."""
+    want = "ʔ a ħ a d u n".split()
+    assert word_verdict(want, "ʔ a ħ a d |".split()) == ("ok", "")
+    assert word_verdict(want, "ʔ a ħ a d".split()) == (
+        "minor", "tanween dropped with no stop heard")
+
+
+def test_a_stop_does_not_excuse_a_missing_consonant():
+    """The ending is what a stop changes. Everything else is still the word."""
+    assert word_verdict("ʔ a ħ a d u n i".split(),
+                        "ʔ a ħ |".split())[0] == "wrong"
+    assert word_verdict("rˤ a bb u k a".split(),
+                        "rˤ a bb |".split())[0] == "wrong"

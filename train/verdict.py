@@ -199,7 +199,20 @@ def _pausal(expected: Sequence[str], heard: Sequence[str]) -> bool:
     if not _stops_after(heard):
         return False
     want, got = fold(expected), fold(heard)
-    return bool(want) and want[-1] in VOWELS and got == want[:-1]
+    if not want or want[-1] not in VOWELS:
+        return False
+    # More than one token can go. "ahadun" read into the next ayah carries
+    # the tanween and then the wasl vowel that joins it -- u n i -- and a
+    # reciter who stops says "ahad" for all three. Comparing against one
+    # dropped vowel only, the word came back wrong for being read correctly.
+    # Every intermediate form counts, not just the shortest: how much goes
+    # depends on where the reader stopped.
+    trimmed = list(want)
+    while trimmed and trimmed[-1] in SHORT_VOWELS:
+        trimmed = trimmed[:-1]
+        if got == trimmed:
+            return True
+    return False
 
 
 def _stopped_on_a_vowel(expected: Sequence[str], heard: Sequence[str]) -> bool:
@@ -233,7 +246,13 @@ def word_verdict(expected: Sequence[str],
     want_bones, got_bones = skeleton(expected), skeleton(heard)
     if want_bones != got_bones:
         if _only_final_nasal(want_bones, got_bones):
-            return "minor", "tanween dropped -- correct at a stop"
+            # The detail always claimed this was correct at a stop without
+            # being able to see one. Now it can: with a stop heard there is
+            # nothing to report, and without one the reader dropped an
+            # ending mid-flow, which is worth saying.
+            if _stops_after(heard):
+                return "ok", ""
+            return "minor", "tanween dropped with no stop heard"
         if _only_final_nasal(got_bones, want_bones):
             return "minor", "tanween sounded -- correct when continuing"
         lost = [t for t in want_bones if t not in got_bones]
