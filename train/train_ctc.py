@@ -766,12 +766,56 @@ class Checkpoints:
              extra: Optional[dict] = None, extractor=None,
              base_model: str = "") -> Optional[Path]:
         """Write a checkpoint if it earns a place; prune the rest."""
-        import torch
-
         if len(self.best) >= self.keep and score >= self.best[-1][0]:
             return None
 
         path = self.out_dir / f"checkpoint-{step:07d}"
+        self._write(path, model, vocab, step, score, optimizer, schedule,
+                    scaler, epoch, batch, extra, extractor, base_model)
+
+        # Keyed by directory, because the end-of-epoch evaluation can land on
+        # the same step the periodic one just used. Appending blindly put the
+        # same checkpoint in the list twice and cost a slot out of three.
+        kept = [entry for entry in self.best if entry[2] != path]
+        self.best = sorted(kept + [(score, step, path)])
+        for _score, _step, stale in self.best[self.keep:]:
+            shutil.rmtree(stale, ignore_errors=True)
+        self.best = self.best[: self.keep]
+
+        if path in [b[2] for b in self.best]:
+            self._link_best()
+        return path
+
+    def save_last(self, model, vocab: Vocab, step: int, score: float,
+                  optimizer=None, schedule=None, scaler=None,
+                  epoch: int = 0, batch: int = 0,
+                  extra: Optional[dict] = None, extractor=None,
+                  base_model: str = "") -> Path:
+        """Overwrite ``last/`` with where the run actually is, always.
+
+        ``save`` keeps the best three by validation PER and drops everything
+        else, which is wrong on its own for a run whose PER is measuring
+        something other than the goal. Here the cut clips end abruptly with no
+        stop token while every validation clip ends with one, so PER can drift
+        upward while the model is getting better at the task; once three
+        checkpoints sit below the current score, nothing is ever written
+        again and a nineteen-hour run ends holding hour two. The last weights
+        are the one checkpoint you cannot reconstruct afterwards, so they are
+        kept unconditionally and separately from the ranking.
+        """
+        path = self.out_dir / "last"
+        self._write(path, model, vocab, step, score, optimizer, schedule,
+                    scaler, epoch, batch, extra, extractor, base_model)
+        return path
+
+    def _write(self, path: Path, model, vocab: Vocab, step: int, score: float,
+               optimizer=None, schedule=None, scaler=None,
+               epoch: int = 0, batch: int = 0,
+               extra: Optional[dict] = None, extractor=None,
+               base_model: str = "") -> None:
+        """The bytes of one checkpoint, wherever it is going."""
+        import torch
+
         path.mkdir(parents=True, exist_ok=True)
         model.save_pretrained(path, safe_serialization=True)
         (path / "vocab.json").write_text(
@@ -806,19 +850,6 @@ class Checkpoints:
                 **(extra or {}),
             }, path / "trainer_state.pt")
 
-        # Keyed by directory, because the end-of-epoch evaluation can land on
-        # the same step the periodic one just used. Appending blindly put the
-        # same checkpoint in the list twice and cost a slot out of three.
-        kept = [entry for entry in self.best if entry[2] != path]
-        self.best = sorted(kept + [(score, step, path)])
-        for _score, _step, stale in self.best[self.keep:]:
-            shutil.rmtree(stale, ignore_errors=True)
-        self.best = self.best[: self.keep]
-
-        if path in [b[2] for b in self.best]:
-            self._link_best()
-        return path
-
     def _link_best(self) -> None:
         """A stable path to the best, since the directory name moves."""
         marker = self.out_dir / "best.json"
@@ -828,9 +859,51 @@ class Checkpoints:
             encoding="utf-8")
 
     def latest(self) -> Optional[Path]:
-        """The most recent checkpoint by step, for resuming."""
-        kept = sorted(self.out_dir.glob("checkpoint-*"))
-        return kept[-1] if kept else None
+        """The furthest-along checkpoint, for resuming.
+
+        ``last/`` wins when it is ahead, which it almost always is: it is
+        written at every evaluation while ``checkpoint-*`` only appears when
+        the score improves. Resuming from the best rather than the last would
+        silently throw away every step since, which is the whole thing
+        ``save_last`` exists to prevent.
+        """
+        candidates = [(self._step_of(p), p)
+                      for p in sorted(self.out_dir.glob("checkpoint-*"))]
+        tail = self.out_dir / "last"
+        if (tail / "model.safetensors").exists():
+            candidates.append((self._step_of(tail), tail))
+        if not candidates:
+            return None
+        # Ties go to the ranked checkpoint: both hold the same step, and that
+        # one carries the score the ranking was built from.
+        return max(candidates, key=lambda pair: (pair[0], pair[1].name != "last"))[1]
+
+    def _step_of(self, path: Path) -> int:
+        """The step a checkpoint directory stopped at, from its own record.
+
+        ``metrics.json`` before ``trainer_state.pt`` because it is always
+        written and costs nothing to read, where the state file is optional
+        and several gigabytes. The directory name is the last resort, and
+        ``last`` has no number in it at all.
+        """
+        metrics = path / "metrics.json"
+        if metrics.exists():
+            try:
+                return int(json.loads(metrics.read_text(encoding="utf-8"))
+                           .get("step", 0))
+            except Exception:
+                pass
+        state = path / "trainer_state.pt"
+        if state.exists():
+            try:
+                import torch
+
+                return int(torch.load(state, map_location="cpu",
+                                      weights_only=False).get("step", 0))
+            except Exception:
+                pass
+        digits = "".join(c for c in path.name if c.isdigit())
+        return int(digits) if digits else 0
 
     def push(self, vocab: Vocab, notes: str = "",
              all_kept: bool = True) -> Optional[str]:
@@ -872,6 +945,17 @@ class Checkpoints:
                 ignore_patterns=["trainer_state.pt"],
                 commit_message=f"runner-up: step {other_step}, "
                                f"val PER {other_score:.4f}")
+        # The last weights go up too, under their own path. They are not a
+        # runner-up -- they are not ranked at all -- and on a run whose PER
+        # drifts for reasons that have nothing to do with the goal they are
+        # the ones worth trying first.
+        tail = self.out_dir / "last"
+        if (tail / "model.safetensors").exists():
+            api.upload_folder(
+                folder_path=str(tail), repo_id=self.repo_id,
+                path_in_repo="last",
+                ignore_patterns=["trainer_state.pt"],
+                commit_message=f"last: step {self._step_of(tail)}")
         return f"https://huggingface.co/{self.repo_id}"
 
 
@@ -1704,9 +1788,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                              optimizer, schedule, scaler,
                                              epoch, batch=i + 1,
                                              extra={"batching": batching}, extractor=processor, base_model=args.model)
+                    checkpoints.save_last(model, vocab, step, scores["per"],
+                                          optimizer, schedule, scaler,
+                                          epoch, batch=i + 1,
+                                          extra={"batching": batching},
+                                          extractor=processor,
+                                          base_model=args.model)
                     print(f"  >> val PER {scores['per']:.4f} on "
                           f"{scores['clips']} clips"
-                          + (f"  saved {saved.name}" if saved else ""),
+                          + (f"  saved {saved.name}" if saved else "")
+                          + "  last written",
                           flush=True)
                     tracker.log({"val/per": scores["per"],
                                  "val/best_per": checkpoints.best_score},
@@ -1714,7 +1805,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     # Published as the run goes, not at the end: a spot VM can
                     # vanish, a restart can hit a stockout, and a crash at hour
                     # forty would otherwise leave nothing on the Hub at all.
-                    if saved and args.push:
+                    # Pushed whether or not the score improved: "last" moved
+                    # even when nothing earned a ranked slot, and that is
+                    # exactly the run where the ranked three are stale.
+                    if args.push:
                         try:
                             checkpoints.push(
                                 vocab, notes=f"Trained from `{args.model}`.")
@@ -1726,8 +1820,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         saved = checkpoints.save(model, vocab, step, scores["per"],
                                  optimizer, schedule, scaler, epoch + 1,
                                  batch=0, extra={"batching": batching}, extractor=processor, base_model=args.model)
+        checkpoints.save_last(model, vocab, step, scores["per"],
+                              optimizer, schedule, scaler, epoch + 1, batch=0,
+                              extra={"batching": batching},
+                              extractor=processor, base_model=args.model)
         print(f"epoch {epoch} done: val PER {scores['per']:.4f}"
-              + (f"  saved {saved.name}" if saved else ""), flush=True)
+              + (f"  saved {saved.name}" if saved else "")
+              + "  last written", flush=True)
         tracker.log({"val/per_full": scores["per"], "val/epoch": epoch},
                     step=step)
 
@@ -1746,6 +1845,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"kept {len(checkpoints.best)} checkpoint(s) in {out_dir}:")
     for score, at, path in checkpoints.best:
         print(f"  {path.name}   val PER {score:.4f}")
+    if (out_dir / "last" / "model.safetensors").exists():
+        print(f"  last         step {checkpoints._step_of(out_dir / 'last')} "
+              f"(unranked, where the run finished)")
 
     tracker.summary({"best_per": checkpoints.best_score,
                      "nan_batches": nan_losses,

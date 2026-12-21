@@ -845,3 +845,65 @@ def test_copies_of_a_cut_clip_cut_at_different_words():
     # Unpinned still draws at random, as it does for a one-epoch-per-clip run.
     assert train_ctc._choose_cut(clip, random.Random(1)).cut_seconds in (
         1.0, 2.0, 3.0)
+
+
+def test_a_run_whose_score_never_improves_still_keeps_its_last_weights(tmp_path):
+    """The failure this guards against cost a real run.
+
+    Validation PER drifted upward from step 1000 of 8924 -- the cut clips end
+    abruptly with no stop token while every validation clip ends with one, so
+    the metric moved against the model for reasons unrelated to the goal.
+    Once three checkpoints sat below the current score, ``save`` returned None
+    at every later evaluation and the run was on course to finish nineteen
+    hours in holding hour two. ``save_last`` writes regardless of rank, so the
+    weights the run actually ended on survive.
+    """
+    vocab = Vocab(["a", "b"])
+    keeper = train_ctc.Checkpoints(tmp_path, keep=3)
+    model = FakeModel()
+
+    for step, score in enumerate([0.026, 0.025, 0.0255], 1):
+        keeper.save(model, vocab, step * 500, score)
+    assert keeper.best_score == 0.025
+
+    # Every later evaluation is worse than all three, as it was on the VM.
+    for step, score in enumerate([0.0275, 0.0280, 0.0290, 0.0310], 4):
+        assert keeper.save(model, vocab, step * 500, score) is None
+        keeper.save_last(model, vocab, step * 500, score)
+
+    ranked = sorted(p.name for p in tmp_path.glob("checkpoint-*"))
+    assert ranked == ["checkpoint-0000500", "checkpoint-0001000",
+                      "checkpoint-0001500"]
+    # ...and the weights from step 3500 are still on disk, unranked.
+    assert (tmp_path / "last" / "model.safetensors").exists()
+    assert json.loads((tmp_path / "last" / "metrics.json").read_text())["step"] == 3500
+
+
+def test_resume_prefers_the_last_weights_over_the_best_ones(tmp_path):
+    """Resuming from the best would silently discard every step since it,
+    which is the whole point of keeping the last ones."""
+    vocab = Vocab(["a"])
+    keeper = train_ctc.Checkpoints(tmp_path, keep=3)
+    model = FakeModel()
+
+    keeper.save(model, vocab, 1000, 0.025)
+    assert keeper.latest().name == "checkpoint-0001000"
+
+    keeper.save_last(model, vocab, 4500, 0.031)
+    assert keeper.latest().name == "last"
+    assert keeper._step_of(tmp_path / "last") == 4500
+    assert keeper._step_of(tmp_path / "checkpoint-0001000") == 1000
+
+
+def test_last_is_overwritten_not_accumulated(tmp_path):
+    """One directory, however long the run: the point is the newest weights,
+    and 2.4 GB a copy would fill the disk by morning."""
+    vocab = Vocab(["a"])
+    keeper = train_ctc.Checkpoints(tmp_path, keep=1)
+    model = FakeModel()
+
+    for step in (500, 1000, 1500):
+        keeper.save_last(model, vocab, step, 0.5)
+
+    assert [p.name for p in tmp_path.iterdir() if p.is_dir()] == ["last"]
+    assert json.loads((tmp_path / "last" / "metrics.json").read_text())["step"] == 1500
