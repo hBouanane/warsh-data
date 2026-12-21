@@ -278,7 +278,13 @@ def _handler():
                 ref = (parse_qs(url.query).get("ref") or [""])[0]
                 try:
                     phonemes, words = expected_for(ref)
+                    # The refs go too. Without them the preview can only
+                    # print a run-on line: the ayah number belongs wherever
+                    # the next word starts a new ayah, and that is not
+                    # recoverable from the joined text.
                     body = {"arabic": " ".join(w["text"] for w in words),
+                            "items": [{"text": w["text"], "ref": w["ref"]}
+                                      for w in words],
                             "words": len(words)}
                 except Exception as exc:
                     body = {"error": str(exc)}
@@ -533,11 +539,16 @@ function syncRef() {
 async function preview() {
   const r = await (await fetch('/api/text?ref=' +
     encodeURIComponent($('ref').value))).json();
-  $('out').innerHTML = r.error
-    ? `<p class="err">${r.error}</p>`
-    : `<div class="card"><div class="hint">what you are about to recite
-         &mdash; ${r.words} words</div>
-       <div class="mushaf" lang="ar">${r.arabic}</div></div>`;
+  if (r.error) { $('out').innerHTML = `<p class="err">${r.error}</p>`; return; }
+  // The same renderer as the result, with every word unflagged: the page
+  // you are about to recite should look like the page you just recited,
+  // ayah numbers included, or the markers appear only after a check and
+  // look like part of the verdict.
+  const page = mushafHTML((r.items || []).map(
+    (w) => ({ text: w.text, ref: w.ref, verdict: 'ok', detail: '', heard: '' })));
+  $('out').innerHTML = `<div class="card">
+    <div class="hint">what you are about to recite &mdash; ${r.words} words</div>
+    <div class="mushaf" lang="ar">${page.html}</div></div>`;
 }
 for (const id of ['surah', 'from', 'to']) $(id).onchange = syncRef;
 $('ref').onchange = preview;
