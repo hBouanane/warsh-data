@@ -59,6 +59,7 @@ else
   mkdir -p "$WORK"
 fi
 chmod 777 "$WORK"
+export WORK
 df -h "$WORK" | tail -1
 
 # Everything the run needs, installed here rather than assumed of the image.
@@ -146,12 +147,15 @@ fi
 # 60-250 ms a GPU spends on a clip. Roughly 36 GB and fifteen minutes, once
 # per machine, on a disk that outlives the run.
 if [ ! -d "$WORK/raw/raw" ]; then
-  python - <<'PULL'
+  # The path comes in as an argument. Reading it from the environment needed
+  # WORK exported, which it was not, and the download died on a KeyError
+  # after twenty minutes of install and label-pulling had gone right.
+  python - "$WORK/raw" <<'PULL'
+import sys
 from huggingface_hub import snapshot_download
-import os
 snapshot_download("Haitam03/warsh-v3", repo_type="dataset",
                   allow_patterns="raw/*", max_workers=8,
-                  local_dir=os.environ["WORK"] + "/raw")
+                  local_dir=sys.argv[1])
 PULL
 fi
 
