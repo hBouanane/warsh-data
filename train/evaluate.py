@@ -65,8 +65,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         choices=("train", "val", "test"))
     parser.add_argument("--repo", default="Haitam03/warsh-v3")
     parser.add_argument("--local", help="pulled shards, to avoid the network")
+    parser.add_argument("--sources", metavar="DIR",
+                        help="source recordings as 16 kHz flac, laid out as "
+                             "<reciter>/<name>.flac. A clip is then cut from "
+                             "its recording as one span, pause and all, "
+                             "instead of being assembled from stored pieces")
+    parser.add_argument("--spans", metavar="PATH", default="out/spans.jsonl",
+                        help="where each segment sits in its recording; "
+                             "needed with --sources")
+    parser.add_argument("--gaps", metavar="PATH", default="out/gaps.json",
+                        help="measured pause lengths per reciter")
     parser.add_argument("-n", type=int, default=400,
                         help="clips to score, sampled evenly per reciter")
+    parser.add_argument("--all", action="store_true",
+                        help="score every clip in the file as given, keeping "
+                             "joined ones. For a set that was chosen rather "
+                             "than sampled -- sampling it again, or dropping "
+                             "its joins, discards the choosing")
     parser.add_argument("--max-seconds", type=float, default=30.0)
     parser.add_argument("--device", default=None)
     parser.add_argument("--out", help="write the per-clip scores here")
@@ -76,20 +91,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     clips = read_examples(Path(args.data) / f"{args.split}.jsonl",
                           args.max_seconds)
-    clips = [c for c in clips if len(c.segment_ids) == 1]      # singles only
+    if not args.all:
+        clips = [c for c in clips if len(c.segment_ids) == 1]  # singles only
     by_reciter: Dict[str, List[Clip]] = collections.defaultdict(list)
     for c in clips:
         by_reciter[c.reciter_slug].append(c)
 
-    # Evenly per reciter, not the first N: the file is ordered by reciter, so
-    # a head would score one voice and call it the split.
-    share = max(1, args.n // max(1, len(by_reciter)))
-    import random
+    if args.all:
+        chosen: List[Clip] = list(clips)
+    else:
+        # Evenly per reciter, not the first N: the file is ordered by
+        # reciter, so a head would score one voice and call it the split.
+        share = max(1, args.n // max(1, len(by_reciter)))
+        import random
 
-    chosen: List[Clip] = []
-    for slug, theirs in sorted(by_reciter.items()):
-        rng = random.Random(hash(slug) & 0xFFFF)
-        chosen += rng.sample(theirs, min(share, len(theirs)))
+        chosen = []
+        for slug, theirs in sorted(by_reciter.items()):
+            rng = random.Random(hash(slug) & 0xFFFF)
+            chosen += rng.sample(theirs, min(share, len(theirs)))
 
     print(f"{args.split}: {len(clips)} clips, {len(by_reciter)} reciters; "
           f"scoring {len(chosen)}")
@@ -98,7 +117,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     model, vocab, extractor = load_model(args.model)
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     model.to(device)
-    store = ClipStore(args.repo, Path(args.local) if args.local else None)
+    # Same source-first path as training. Without it a checkpoint can only be
+    # scored against the published shards, which is the network for every
+    # clip and the assembled version of any joined one -- a different signal
+    # from the one the model was trained and will be judged on.
+    spans, gaps = {}, {}
+    if args.sources:
+        for line in Path(args.spans).read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                row = json.loads(line)
+                spans[row["segment_id"]] = (row["start_ms"], row["end_ms"])
+        if Path(args.gaps).exists():
+            gaps = json.loads(Path(args.gaps).read_text(encoding="utf-8"))
+        print(f"{len(spans):,} segment positions, "
+              f"pauses measured for {len(gaps)} reciters", flush=True)
+    store = ClipStore(args.repo, Path(args.local) if args.local else None,
+                      sources=Path(args.sources) if args.sources else None,
+                      spans=spans, gaps=gaps)
 
     scores: Dict[str, List[tuple]] = collections.defaultdict(list)
     confused: collections.Counter = collections.Counter()
