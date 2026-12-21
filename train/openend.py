@@ -381,6 +381,29 @@ def token_spans(model, vocab: Vocab, extractor, wave: np.ndarray,
             for tok, (a, b) in zip(tokens, frames)]
 
 
+def token_spans_batch(model, vocab: Vocab, extractor,
+                      waves: Sequence[np.ndarray], labels: Sequence[str],
+                      device: str = "cpu") -> List[List[Tuple[str, float, float]]]:
+    """``token_spans`` for several clips in one forward pass.
+
+    Group clips of similar length before calling this: a batch is padded to
+    its longest member and attention is quadratic in length, so mixing a
+    two-second clip with a thirty-second one pays for the thirty twice over.
+    """
+    tokens = [[t for t in label.split() if t != PAUSE] for label in labels]
+    ids = [[vocab.ids[t] for t in row if t in vocab.ids] for row in tokens]
+    tokens = [[t for t in row if t in vocab.ids] for row in tokens]
+
+    out: List[List[Tuple[str, float, float]]] = []
+    for row_tokens, row_ids, (logp, spf) in zip(
+            tokens, ids, log_probs_batch(model, extractor, waves, device)):
+        frames = forced_align(logp, row_ids)
+        out.append([] if not frames else
+                   [(tok, round(a * spf, 3), round((b + 1) * spf, 3))
+                    for tok, (a, b) in zip(row_tokens, frames)])
+    return out
+
+
 def cut_at(wave: np.ndarray, spans: Sequence[Tuple[str, float, float]],
            index: int, margin: float = MARGIN,
            fade: float = FADE, tail: float = 0.0,
