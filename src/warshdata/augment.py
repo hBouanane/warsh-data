@@ -328,13 +328,17 @@ def change_voice(wave: np.ndarray, rng: random.Random,
 def _ffmpeg_filter(wave: np.ndarray, chain: str) -> np.ndarray:
     """Run one ffmpeg filter chain over raw PCM, in and out through pipes.
 
-    stdin is fed from a thread. Writing the samples inline deadlocks as soon
-    as they exceed the pipe buffer -- ffmpeg stops reading to write output
-    nobody is draining, and both ends wait.
+    communicate() does the feeding. A bare stdin.write() deadlocks once the
+    samples exceed the pipe buffer -- ffmpeg stops reading to write output
+    nobody is draining, and both ends wait -- and so does writing from a
+    helper thread: communicate() opens by flushing stdin, which blocks on the
+    buffer lock that thread holds, so the main thread never reaches the loop
+    that would drain stdout, and the timeout never starts. communicate(input=)
+    writes stdin and drains stdout in one selector loop, which is the point
+    of it.
     """
     import shutil
     import subprocess
-    import threading
 
     if wave.size < 256 or not shutil.which("ffmpeg"):
         return wave
@@ -346,21 +350,16 @@ def _ffmpeg_filter(wave: np.ndarray, chain: str) -> np.ndarray:
          "-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "1", "pipe:1"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
-    def feed():
-        try:
-            proc.stdin.write(pcm)
-            proc.stdin.close()
-        except (BrokenPipeError, ValueError):
-            pass
-
-    writer = threading.Thread(target=feed, daemon=True)
-    writer.start()
     try:
-        out, _ = proc.communicate(timeout=60)
+        out, _ = proc.communicate(input=pcm, timeout=60)
     except subprocess.TimeoutExpired:
         proc.kill()
+        proc.communicate()
         return wave
-    writer.join(timeout=1)
+    except BrokenPipeError:
+        proc.kill()
+        proc.communicate()
+        return wave
     if not out:
         return wave
     return np.frombuffer(out, dtype="<i2").astype(np.float32) / 32767.0
