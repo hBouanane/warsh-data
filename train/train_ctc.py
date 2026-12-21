@@ -35,7 +35,8 @@ import random
 import shutil
 import sys
 import time
-from dataclasses import dataclass
+import dataclasses
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
@@ -68,6 +69,9 @@ and 296 fall back, 235 of them Hussary's. Two seconds would cost 3,394 joins
 for nothing -- a two-second pause is a long breath -- and five would admit the
 holes.
 """
+
+PAUSE = "|"
+"""The stop token, as the labels write it."""
 
 GAP_SPLICE = 0.005
 """Fade at each side of a spliced-in pause, in seconds.
@@ -168,6 +172,11 @@ class Clip:
     #: much silence to leave after. See Example.cut_seconds.
     cut_seconds: Optional[float] = None
     tail_seconds: float = 0.0
+    #: Every word end this clip may be cut at, as ``(seconds, tokens)``. The
+    #: forced alignment that finds one finds them all -- 6.2 a clip -- so the
+    #: loader draws a different one each epoch rather than repeating a single
+    #: cut three times. Same GPU hour, six times the variety.
+    cut_options: List[tuple] = field(default_factory=list)
 
 
 def read_examples(path: Path, max_seconds: float = 30.0) -> List[Clip]:
@@ -188,6 +197,7 @@ def read_examples(path: Path, max_seconds: float = 30.0) -> List[Clip]:
                 seconds=row.get("seconds", 0.0),
                 cut_seconds=row.get("cut_seconds"),
                 tail_seconds=row.get("tail_seconds", 0.0),
+                cut_options=[tuple(o) for o in row.get("cut_options", [])],
                 phonemes=row["phonemes"],
             ))
     return out
@@ -420,6 +430,33 @@ def _taper(wave: np.ndarray, width: int, which: str) -> np.ndarray:
     return out
 
 
+def _choose_cut(clip: Clip, rng: random.Random) -> Clip:
+    """Pick one of a cut clip's word ends, and whether a stop follows it.
+
+    Drawn per epoch, not fixed at build time: the alignment that found one
+    safe cut point found every safe cut point, so the same clip can stop at a
+    different word each time it comes round.
+
+    The silence is the difference between two events. With it, sound then
+    nothing is a person stopping -- and stopping with the word's ending still
+    pronounced, which is incorrect reading, so the label carries the stop
+    token. Without it the clip is a window that ran out, nothing followed, and
+    no stop was made.
+    """
+    if not clip.cut_options:
+        return clip
+
+    seconds, tokens = clip.cut_options[rng.randrange(len(clip.cut_options))]
+    words = clip.phonemes.split()
+    kept = [t for t in words if t != PAUSE][:tokens]
+    stopped = rng.random() < 0.5
+    tail = round(rng.uniform(0.25, 0.9), 3) if stopped else 0.0
+    return dataclasses.replace(
+        clip,
+        phonemes=" ".join(kept + ([PAUSE] if stopped else [])),
+        cut_seconds=seconds, tail_seconds=tail, cut_options=[])
+
+
 class CorpusDataset:
     """Clips, augmented on the fly.
 
@@ -446,12 +483,14 @@ class CorpusDataset:
         from warshdata.augment import AugmentConfig, augment as corrupt
 
         clip = self.clips[i]
+        rng = random.Random((self.seed, self.epoch, i).__hash__())
+        clip = _choose_cut(clip, rng)
+
         wave = self.store.waveform(clip)
         if wave is None or wave.size < SAMPLE_RATE // 8:
             return None
 
         phonemes = clip.phonemes
-        rng = random.Random((self.seed, self.epoch, i).__hash__())
 
         if self.scramble_prob and rng.random() < self.scramble_prob:
             # The model must not be able to recite ahead of the speaker. Left

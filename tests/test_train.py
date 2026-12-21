@@ -718,3 +718,23 @@ def test_a_cut_clip_is_shortened_and_may_end_in_silence(tmp_path):
     long = store.waveform(stopped)
     assert abs(long.size / 16000 - 4.5) < 0.01
     assert float(np.abs(long[-1600:]).max()) < 0.01     # ends in silence
+
+
+def test_a_cut_clip_stops_somewhere_different_each_epoch():
+    """The alignment that finds one safe word end finds them all -- 6.2 a clip
+    -- so the loader draws one per epoch instead of repeating a single cut.
+    Same GPU hour, several times the variety."""
+    import random
+
+    clip = train_ctc.Clip("x__cut", ["a"], "r/1", "r", 8.0, "a b c d e f |",
+                          cut_options=[(2.0, 2), (4.0, 4), (6.0, 6)])
+    seen = set()
+    for i in range(30):
+        got = train_ctc._choose_cut(clip, random.Random(i))
+        seen.add((got.cut_seconds, got.phonemes))
+        # The label is the words up to the cut, and the stop token only where
+        # silence follows -- with it the clip is a person stopping on a
+        # sounded ending, without it a window that ran out.
+        assert got.phonemes.endswith("|") == (got.tail_seconds > 0)
+        assert got.cut_options == []
+    assert len(seen) >= 5

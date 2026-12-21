@@ -129,42 +129,42 @@ def main() -> int:
                 skipped["nowhere to cut"] = skipped.get("nowhere to cut", 0) + 1
                 continue
 
-            at = picks[0]
-            seam = (spans_t[at + 1][1] if at + 1 < len(spans_t)
-                    else spans_t[at][2]) + O.MARGIN
-            if seam < 1.2 or seam > wave.size / 16000 - 0.2:
+            # Every safe word end, not the best one. The alignment that finds
+            # one finds them all, so the loader can stop this clip at a
+            # different word each epoch -- the same GPU hour, several times
+            # the variety, and the cut no longer repeats identically.
+            options = []
+            longest = wave.size / 16000 - 0.2
+            for at in sorted(picks):
+                seam = (spans_t[at + 1][1] if at + 1 < len(spans_t)
+                        else spans_t[at][2]) + O.MARGIN
+                if 1.2 <= seam <= longest:
+                    options.append([round(seam, 3), at + 1])
+            if not options:
                 skipped["too short"] = skipped.get("too short", 0) + 1
                 continue
 
-            stopped = len(made) % 2 == 0
-            tail = round(rng.uniform(*TAIL), 3) if stopped else 0.0
-            label = " ".join(t for t, _, _ in spans_t[: at + 1])
-            if stopped:
-                label += " |"
-
             out = dict(row)
-            out["example_id"] = f"{row['example_id']}__cut{at}"
-            out["seconds"] = round(seam + tail, 3)
-            out["phonemes"] = label
-            out["cut_seconds"] = round(seam, 3)
-            out["tail_seconds"] = tail
+            out["example_id"] = f"{row['example_id']}__cut"
+            out["seconds"] = round(max(o[0] for o in options) + TAIL[1], 3)
+            out["phonemes"] = " ".join(t for t, _, _ in spans_t)
+            out["cut_options"] = options
             out["inner_pauses"] = []
             fh.write(json.dumps(out, ensure_ascii=False) + "\n")
             made.append(out)
 
             if len(made) % 500 == 0:
                 rate = (time.time() - started) / len(made)
-                print(f"  {len(made):,} cuts from {looked:,} clips "
+                print(f"  {len(made):,} clips from {looked:,} looked at "
                       f"({rate*1000:.0f} ms each, "
                       f"~{rate*(WANTED-len(made))/60:.0f} min left)", flush=True)
 
-    stopped = sum(1 for m in made if m["tail_seconds"] > 0)
-    print(f"\n{len(made):,} cuts -> {OUT}")
-    print(f"  {stopped:,} with silence after (a stop on a sounded ending), "
-          f"{len(made)-stopped:,} without (a window that ran out)")
+    points = sum(len(m["cut_options"]) for m in made)
+    print(f"\n{len(made):,} clips -> {OUT}")
+    print(f"  {points:,} cut points between them, "
+          f"{points/max(len(made),1):.1f} a clip -- the loader draws one per "
+          f"epoch, with silence after it half the time")
     print(f"  from {looked:,} clips looked at; skipped: {skipped}")
-    if made:
-        print(f"  average kept {sum(m['cut_seconds'] for m in made)/len(made):.1f}s")
     return 0
 
 
