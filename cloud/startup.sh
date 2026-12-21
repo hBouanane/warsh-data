@@ -182,13 +182,19 @@ if [ ! -d "$WORK/flac" ] || [ -z "$(ls -A "$WORK/flac" 2>/dev/null)" ]; then
     mkdir -p "$(dirname "$out")"
     # Written aside and renamed: an interrupted run otherwise leaves a half
     # file that the check above accepts, and the first sign of that is a
-    # crash in the loader. -sample_fmt s16 is not optional either -- an mp3
-    # decodes to float and the flac encoder follows it to 24 bits, eight of
-    # them decoder noise, which does not compress: the files came out larger
-    # than uncompressed audio.
+    # crash in the loader.
+    #
+    # -f flac goes with that, and is why the first attempt converted nothing:
+    # ffmpeg takes the container from the file's extension, and ".part" is not
+    # one it knows -- "Unable to find a suitable output format", once per
+    # recording. Naming the format makes the output name irrelevant.
+    #
+    # -sample_fmt s16 is not optional either: an mp3 decodes to float and the
+    # flac encoder follows it to 24 bits, eight of them decoder noise, which
+    # does not compress, so the files came out larger than uncompressed audio.
     ffmpeg -loglevel error -nostdin -y -i "$src" \
       -ar 16000 -ac 1 -sample_fmt s16 -c:a flac -compression_level 8 \
-      "$out.part" && mv "$out.part" "$out"
+      -f flac "$out.part" && mv "$out.part" "$out"
   done
   echo "converted $(find "$WORK/flac" -name '*.flac' | wc -l) recordings"
 fi
