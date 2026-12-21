@@ -66,7 +66,7 @@ On-demand, with no second disk:
 gcloud compute instances create warsh-train \
   --zone=europe-west4-a \
   --machine-type=g2-standard-8 \
-  --image-family=pytorch-latest-gpu --image-project=deeplearning-platform-release \
+  --image-family=common-cu129-ubuntu-2204-nvidia-580 --image-project=deeplearning-platform-release \
   --boot-disk-size=150GB --boot-disk-type=pd-balanced \
   --maintenance-policy=TERMINATE \
   --metadata-from-file=startup-script=cloud/startup.sh \

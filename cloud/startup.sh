@@ -100,8 +100,14 @@ fi
 
 # torch from its own index: the wheels on PyPI are cpu-only on some platforms,
 # and a cpu torch on an L4 fails as a slow run rather than as an error.
+#
+# cu128 to match the image. The deep-learning families were renamed and
+# pytorch-latest-gpu, which this script named until today, no longer resolves;
+# the current ones are common-cu129-ubuntu-2204-nvidia-580 and
+# pytorch-2-9-cu129-ubuntu-2204, carrying a CUDA 12.9 driver. cu124 would run
+# on it, a newer driver taking an older runtime, but this is the matched build.
 if ! python -c "import torch; assert torch.cuda.is_available()" 2>/dev/null; then
-  uv pip install -q torch --index-url https://download.pytorch.org/whl/cu124
+  uv pip install -q torch --index-url https://download.pytorch.org/whl/cu128
 fi
 uv pip install -q -e "$WORK/warsh-lab"
 uv pip install -q --no-deps -e "$WORK/warsh-data"
