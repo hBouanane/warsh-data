@@ -116,7 +116,11 @@ if ! python -c "import torch; assert torch.cuda.is_available()" 2>/dev/null; the
 fi
 uv pip install -q -e "$WORK/warsh-lab"
 uv pip install -q --no-deps -e "$WORK/warsh-data"
-uv pip install -q huggingface_hub pyarrow rapidfuzz quranic-phonemizer \
+# hf_xet is not decoration: without it huggingface_hub falls back to plain
+# HTTP, and the 22 GB of recordings took an hour and a half rather than twenty
+# minutes -- most of the setup time on a fresh machine, paid again on every
+# rebuild.
+uv pip install -q "huggingface_hub[hf_xet]" pyarrow rapidfuzz quranic-phonemizer \
   soundfile "transformers>=4.38" bitsandbytes wandb
 python -c "import torch; print(f'torch {torch.__version__}, cuda {torch.cuda.is_available()}')"
 
