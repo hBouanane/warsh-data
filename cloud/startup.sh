@@ -160,18 +160,23 @@ fi
 # flac costs 5 ms wherever it lands. Reading a join measures 10 ms against the
 # 60-250 ms a GPU spends on a clip. Roughly 36 GB and fifteen minutes, once
 # per machine, on a disk that outlives the run.
-if [ ! -d "$WORK/raw/raw" ]; then
-  # The path comes in as an argument. Reading it from the environment needed
-  # WORK exported, which it was not, and the download died on a KeyError
-  # after twenty minutes of install and label-pulling had gone right.
-  python - "$WORK/raw" <<'PULL'
+# Always, not "unless the directory exists". The first attempt was killed
+# part-way and left 1,216 of 1,494 recordings, and the directory check then
+# called it complete -- the run would have trained on 81% of the corpus
+# without a word about the rest. snapshot_download skips what it already has,
+# so a complete set costs a metadata check.
+#
+# The path comes in as an argument. Reading it from the environment needed
+# WORK exported, which it was not, and this died on a KeyError after twenty
+# minutes of install and label-pulling had gone right.
+python - "$WORK/raw" <<'PULL'
 import sys
 from huggingface_hub import snapshot_download
 snapshot_download("Haitam03/warsh-v3", repo_type="dataset",
                   allow_patterns="raw/*", max_workers=8,
                   local_dir=sys.argv[1])
 PULL
-fi
+echo "recordings on disk: $(find "$WORK/raw/raw" -name '*.mp3' | wc -l)"
 
 # Counted, not "is the directory empty". A failed attempt leaves the per-
 # reciter directories behind, which made the emptiness check call the job done
