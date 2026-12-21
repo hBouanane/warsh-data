@@ -75,6 +75,10 @@ fi
 # Python 3.12 through uv rather than apt. Debian has no 3.12 package and the
 # deadsnakes archive is Ubuntu only, so apt would silently leave whatever the
 # image shipped; uv fetches a build on any distro and takes seconds.
+# HOME is not set for a metadata startup script, and `set -u` turns reading it
+# into an immediate exit -- which is how the first boot died before installing
+# anything at all.
+export HOME="${HOME:-/root}"
 export PATH="$HOME/.local/bin:$PATH"
 if ! command -v uv >/dev/null; then
   curl -LsSf https://astral.sh/uv/install.sh | sh
