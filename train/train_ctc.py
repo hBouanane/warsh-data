@@ -1311,7 +1311,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     store = ClipStore(args.repo, Path(args.local) if args.local else None,
                       sources=Path(args.sources) if args.sources else None,
                       spans=spans, gaps=gaps)
-    processor = AutoFeatureExtractor.from_pretrained(args.model)
+    # A checkpoint of our own may not carry one: the trainer saved weights and
+    # a vocabulary and nothing else until recently, so warm-starting from
+    # warsh-ctc-v1 died here with "Can't load feature extractor". The base
+    # model's is the right one anyway -- the extractor is fixed by the
+    # architecture, not learned.
+    try:
+        processor = AutoFeatureExtractor.from_pretrained(args.model)
+    except Exception:
+        print(f"  (no feature extractor in {args.model}; using {DEFAULT_MODEL})")
+        processor = AutoFeatureExtractor.from_pretrained(DEFAULT_MODEL)
 
     train_set = CorpusDataset(train_clips, store, vocab,
                               augment=not args.no_augment,

@@ -173,7 +173,13 @@ snapshot_download("Haitam03/warsh-v3", repo_type="dataset",
 PULL
 fi
 
-if [ ! -d "$WORK/flac" ] || [ -z "$(ls -A "$WORK/flac" 2>/dev/null)" ]; then
+# Counted, not "is the directory empty". A failed attempt leaves the per-
+# reciter directories behind, which made the emptiness check call the job done
+# and skip every file -- the run then reached training with no audio at all.
+want_flac=$(find "$WORK/raw/raw" -name '*.mp3' 2>/dev/null | wc -l)
+have_flac=$(find "$WORK/flac" -name '*.flac' 2>/dev/null | wc -l)
+echo "recordings: $want_flac mp3, $have_flac already converted"
+if [ "$have_flac" -lt "$want_flac" ]; then
   find "$WORK/raw/raw" -name '*.mp3' | while read -r src; do
     slug=$(basename "$(dirname "$src")")
     name=$(basename "$src" .mp3)
