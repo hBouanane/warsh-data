@@ -62,7 +62,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--model", default="Haitam03/warsh-ctc-v1")
     parser.add_argument("--data", default="out/dataset")
     parser.add_argument("--split", default="test",
-                        choices=("train", "val", "test"))
+                        help="which <split>.jsonl under --data to score. Any "
+                             "name, not only the three the corpus ships: a "
+                             "chosen evaluation set is a file like any other, "
+                             "and the point of choosing it is to score it")
     parser.add_argument("--repo", default="Haitam03/warsh-v3")
     parser.add_argument("--local", help="pulled shards, to avoid the network")
     parser.add_argument("--sources", metavar="DIR",
