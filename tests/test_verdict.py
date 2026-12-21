@@ -188,3 +188,61 @@ def test_an_added_sound_still_goes_to_the_word_it_precedes():
     judged = judge_words(words, "b a ʔ d a")
     assert judged[1]["heard"] == "ʔ d a"
     assert judged[1]["verdict"] == "wrong"
+
+
+def test_tafkheem_colours_the_vowel_it_does_not_lengthen_it():
+    """The velarised laam of the name colours the vowel after it. Same vowel,
+    same length -- reported as "held a different length", which was not even
+    the right complaint."""
+    assert word_verdict("ll a: h u".split(), "lˤlˤ aˤ: h u".split()) == ("ok", "")
+
+
+def test_a_word_begun_after_a_stop_may_sound_its_hamzat_wasl():
+    """Hamzat wasl is elided reading on and sounded when begun from rest. The
+    reference carries the continuous form, so a reciter who stops at the end
+    of an ayah and starts the next says one sound it does not carry --
+    correctly. Reported as written it is "added ʔ", a false alarm on the most
+    ordinary thing anyone does.
+    """
+    words = [{"text": "alm", "phonemes": "ʔ a l i f l a: m̃ i: m a"},
+             {"text": "allah", "phonemes": "ll a: h u"}]
+
+    stopped = judge_words(words, "ʔ a l i f l a: m̃ i: m | ʔ a lˤlˤ aˤ: h u")
+    assert [w["verdict"] for w in stopped] == ["ok", "ok"]
+    assert stopped[0]["heard"].endswith("|")
+
+    # Read straight through, the wasl vowel is on the first word and the
+    # second starts at its consonant. Also correct.
+    joined = judge_words(words, "ʔ a l i f l a: m̃ i: m a lˤlˤ aˤ: h u")
+    assert [w["verdict"] for w in joined] == ["ok", "ok"]
+
+
+def test_the_stop_still_finds_its_word_when_a_restart_follows_it():
+    """The stop and the restart hamza together read as a replacement rather
+    than an insertion, so the stop went forward with them and the word that
+    was stopped on kept its sounded ending unreported."""
+    words = [{"text": "alm", "phonemes": "ʔ a l i f l a: m̃ i: m a"},
+             {"text": "allah", "phonemes": "ll a: h u"}]
+    judged = judge_words(words, "ʔ a l i f l a: m̃ i: m a | ʔ a lˤlˤ aˤ: h u")
+    assert judged[0]["heard"].endswith("m a |")
+    assert judged[0]["verdict"] == "minor"
+    assert judged[0]["detail"] == "stopped here without dropping the ending"
+    assert judged[1]["verdict"] == "ok"
+
+
+def test_an_added_hamza_without_a_stop_is_still_an_error():
+    """Only a word begun from silence is excused. The same hamza read on is
+    a different word -- it is most of what separates Warsh from Hafs."""
+    words = [{"text": "one", "phonemes": "b a"},
+             {"text": "two", "phonemes": "ll a: h u"}]
+    judged = judge_words(words, "b a ʔ a lˤlˤ aˤ: h u")
+    assert judged[1]["verdict"] == "wrong"
+
+
+def test_a_word_with_a_hamza_of_its_own_keeps_being_judged_after_a_stop():
+    """The excuse is for a hamza the stop created, not for one the word has.
+    A missing hamza is a different reading, stop or no stop."""
+    words = [{"text": "one", "phonemes": "b a"},
+             {"text": "two", "phonemes": "ʔ a ħ a d"}]
+    assert judge_words(words, "b a | ʔ a ħ a d")[1]["verdict"] == "ok"
+    assert judge_words(words, "b a | ħ a d")[1]["verdict"] == "wrong"

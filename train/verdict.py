@@ -57,6 +57,7 @@ the flag quoted above.
 ALLOPHONES = {
     "ŋ": "n", "ñ": "n", "m̃": "m", "w̃": "w", "j̃": "j",
     "rˤ": "r", "rˤrˤ": "rr", "lˤ": "l", "lˤlˤ": "ll",
+    "aˤ:": "a:",
     "ʔ̞": "ʔ",
     "Q": None,
     "|": None,
@@ -130,6 +131,35 @@ def shorten(tokens: Sequence[str]) -> List[str]:
 NASALS = {"n", "m"}
 
 
+SHORT_VOWELS = {"a", "i", "u"}
+
+
+def _drop_restart_hamza(expected: Sequence[str],
+                        heard: Sequence[str]) -> List[str]:
+    """Take off the hamza a word gains by being started after a stop.
+
+    Hamzat wasl is elided when the reciter reads on and sounded when they
+    begin from it. The reference carries the continuous form -- the previous
+    word ends in the wasl vowel and this one starts at its consonant -- so a
+    reciter who stops and begins again says one sound the reference does not
+    carry, correctly. Reported as written it is "added ʔ", a false alarm on
+    the most ordinary thing anyone does: stopping at the end of an ayah and
+    starting the next.
+
+    Only where the word does not already begin with a hamza of its own,
+    which is a letter and has to keep being judged.
+    """
+    tokens = list(heard)
+    if len(tokens) < 2 or tokens[0] not in ("ʔ", "ʔ̞"):
+        return tokens
+    if tokens[1] not in SHORT_VOWELS:
+        return tokens
+    want = fold(expected)
+    if want and want[0] == "ʔ":
+        return tokens
+    return tokens[2:]
+
+
 def _only_final_nasal(want: Sequence[str], got: Sequence[str]) -> bool:
     """Whether the sole difference is a nasal at the end of the word.
 
@@ -191,8 +221,15 @@ def _stopped_on_a_vowel(expected: Sequence[str], heard: Sequence[str]) -> bool:
 
 
 def word_verdict(expected: Sequence[str],
-                 heard: Sequence[str]) -> Tuple[str, str]:
-    """``(outcome, detail)`` for one word."""
+                 heard: Sequence[str],
+                 after_stop: bool = False) -> Tuple[str, str]:
+    """``(outcome, detail)`` for one word.
+
+    ``after_stop`` says the reciter began this word from silence, which
+    changes what counts as correct at its start.
+    """
+    if after_stop:
+        heard = _drop_restart_hamza(expected, heard)
     want_bones, got_bones = skeleton(expected), skeleton(heard)
     if want_bones != got_bones:
         if _only_final_nasal(want_bones, got_bones):
@@ -269,12 +306,52 @@ def judge_words(words: Sequence[Dict[str, str]], heard: str,
     if trailing and mapped:
         mapped[-1] += trailing
 
+    # One list of heard positions per word, before any of it is judged, so a
+    # stop can be allowed to end its word.
+    places = [[i for group in mapped[lo:hi] for i in group]
+              for lo, hi in spans]
+
+    # A stop is only ever the last thing in a word. Two ways it lands wrong:
+    # the aligner can leave it at the head of the following word (a stop plus
+    # a restart hamza reads as a replacement, not an insertion, so it goes
+    # forward with the rest), or it can keep tokens after it that were said
+    # once the silence was over. Both lose the pausal reading -- the word
+    # comes back "a different word" for having been recited correctly.
+    #
+    # Settled rather than swept once, because moving a stop back can leave
+    # the word that received it with tokens after a stop, which then have to
+    # move forward in their turn.
+    def _is_stop(i: int) -> bool:
+        return i < len(got) and got[i] == PAUSE
+
+    for _ in range(len(places) + 1):
+        moved = False
+        for n in range(len(places)):
+            # A stop at the head belongs to the word just finished.
+            while n and places[n] and _is_stop(places[n][0]):
+                places[n - 1].append(places[n].pop(0))
+                moved = True
+            # Anything after a stop was said after the silence.
+            here = places[n]
+            stop = max((k for k, i in enumerate(here) if _is_stop(i)),
+                       default=None)
+            if n + 1 < len(places) and stop is not None and stop < len(here) - 1:
+                places[n + 1] = here[stop + 1:] + places[n + 1]
+                places[n] = here[:stop + 1]
+                moved = True
+        if not moved:
+            break
+
     out = []
-    for word, (lo, hi) in zip(words, spans):
+    for n, (word, (lo, hi)) in enumerate(zip(words, spans)):
         expected = word["phonemes"].split()
-        where = [i for group in mapped[lo:hi] for i in group]
+        where = places[n]
         heard_here = [got[i] for i in where if i < len(got)]
-        outcome, detail = word_verdict(expected, heard_here)
+        began_after_stop = bool(
+            n and places[n - 1]
+            and got[places[n - 1][-1]] == PAUSE
+            and places[n - 1][-1] < len(got))
+        outcome, detail = word_verdict(expected, heard_here, began_after_stop)
         entry = {"text": word["text"], "ref": word.get("ref"),
                  "verdict": outcome, "detail": detail,
                  "expected": " ".join(expected),
