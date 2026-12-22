@@ -29,8 +29,13 @@ from typing import Optional, Sequence
 from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from compare_models import (Reader, compare,  # noqa: E402
+                            second_opinion)
+import beginner  # noqa: E402
+import drills  # noqa: E402
+from forms import word_forms  # noqa: E402
 from stream import Session, pcm16_to_float
-from verdict import judge_words, summarise
+from verdict import fold, judge_words, summarise
 from predict import (differences, load_model, read_audio,  # noqa: E402
                      soften, transcribe_timed)
 from train_ctc import per  # noqa: E402
@@ -38,18 +43,23 @@ from train_ctc import per  # noqa: E402
 STATE: dict = {}
 
 
-def expected_for(ref: str):
-    """Phonemes and Arabic for a span, from the reference text."""
-    import quranic_phonemizer as qp
+def _phonemizer():
+    if "phonemizer" not in STATE:
+        import quranic_phonemizer as qp
 
-    phonemizer = STATE.setdefault("phonemizer", qp.Phonemizer(riwayah="warsh"))
-    result = phonemizer.analyse(ref)
-    by_word = collections.defaultdict(list)
-    for sound in result.sounds:
-        by_word[sound.word_id.value].append(sound.token)
-    words = [{"text": w.text, "ref": w.ref,
-              "phonemes": " ".join(by_word[w.id.value])} for w in result.words]
-    return " ".join(w["phonemes"] for w in words), words
+        STATE["phonemizer"] = qp.Phonemizer(riwayah="warsh")
+    return STATE["phonemizer"]
+
+
+def expected_for(ref: str) -> list:
+    """The words of a span, each with its joined, stopped and started forms."""
+    cache = STATE.setdefault("forms", {})
+    if ref not in cache:
+        cache[ref] = word_forms(_phonemizer(), ref)
+    return cache[ref]
+
+
+SURAHS = Path(__file__).resolve().parents[1] / "out" / "surahs.json"
 
 
 def surah_list() -> list:
@@ -60,13 +70,19 @@ def surah_list() -> list:
     286 most mushafs print -- so a picker built on the usual numbers would
     quietly hand back the wrong text.
     """
-    import quranic_phonemizer as qp
-
-    phonemizer = STATE.setdefault("phonemizer", qp.Phonemizer(riwayah="warsh"))
     cached = STATE.get("surahs")
     if cached:
         return cached
 
+    # Working it out takes most of a minute, and until then the page is blank,
+    # so it is kept between runs -- for this version of the phonemiser only.
+    from importlib.metadata import version
+    kept = SURAHS.with_name(f"surahs-{version('quranic-phonemizer')}.json")
+    if kept.exists():
+        STATE["surahs"] = json.loads(kept.read_text(encoding="utf-8"))
+        return STATE["surahs"]
+
+    phonemizer = _phonemizer()
     out = []
     for n in range(1, 115):
         lo, hi = 1, 300
@@ -86,6 +102,8 @@ def surah_list() -> list:
         opening = " ".join(w.text for w in first.words[:3])
         out.append({"n": n, "verses": lo, "opening": opening})
     STATE["surahs"] = out
+    kept.parent.mkdir(parents=True, exist_ok=True)
+    kept.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
     return out
 
 
@@ -129,25 +147,55 @@ def word_faults(words: list, heard: str, tolerant: bool = False) -> list:
             for i, w in enumerate(words)]
 
 
-def check(audio_path: Path, ref: str) -> dict:
+def check(audio_path: Path, ref: str, head: str = "main") -> dict:
+    """``head`` picks who is listened to: the final head, the early one, or
+    the final head with the early one as a second opinion."""
     wave = read_audio(audio_path)
-    heard, times = transcribe_timed(STATE["model"], STATE["vocab"],
-                                    STATE["extractor"], wave, STATE["device"])
+    placed = said = None
+    if head == "both":
+        said = STATE["readers"][0].read(wave)
+        heard = said["heard"]
+        times = [round(a * wave.size / 16000, 3) for a in said["at"]]
+    elif head == "early":
+        said = STATE["readers"][0].read(wave)
+        if "early" not in said:
+            return {"error": "this checkpoint has no early head"}
+        heard = " ".join(said["early"])
+        times = None
+        placed = (said["heard"], [round(a * wave.size / 16000, 3)
+                                  for a in said["at"]])
+    else:
+        heard, times = transcribe_timed(STATE["model"], STATE["vocab"],
+                                        STATE["extractor"], wave,
+                                        STATE["device"])
     STATE["last_wave"] = wave
-    out = {"heard": heard, "seconds": round(wave.size / 16000, 1)}
+    out = {"heard": heard, "seconds": round(wave.size / 16000, 1),
+           "head": head}
     if not ref:
         return out
 
     try:
-        expected, words = expected_for(ref)
+        words = expected_for(ref)
     except Exception as exc:
         out["error"] = f"could not read {ref!r}: {exc}"
         return out
 
-    out["expected"] = expected
     out["arabic"] = " ".join(w["text"] for w in words)
     judged = judge_words(words, heard, times)
+    if head == "both" and "early" in said:
+        judged = second_opinion(judged, said["early"], said["sure"])
+    if placed:
+        # The early head does not know when it heard anything; the final head
+        # does, so each word is played back from there.
+        for w, timed in zip(judged, judge_words(words, *placed)):
+            if "start" in timed:
+                w["start"], w["end"] = timed["start"], timed["end"]
     out["judged"] = judged
+    # What this recitation should have sounded like, given where it stopped.
+    expected = " ".join(
+        f"{w['expected']} |" if w["heard"].endswith("|") else w["expected"]
+        for w in judged)
+    out["expected"] = expected
     out["summary"] = summarise(judged)
     # The phoneme view stays, behind a toggle: it is what to look at when the
     # word view says something surprising.
@@ -156,6 +204,139 @@ def check(audio_path: Path, ref: str) -> dict:
         out[name] = {"match": round(1.0 - per(want, got), 3),
                      "flags": differences(want, got)}
     return out
+
+
+def hafs_for(ref: str) -> list:
+    """How Hafs says the words of a span, to know its readings by."""
+    cache = STATE.setdefault("hafs_forms", {})
+    if ref not in cache:
+        if "hafs" not in STATE:
+            import quranic_phonemizer as qp
+
+            STATE["hafs"] = qp.Phonemizer(riwayah="hafs")
+        cache[ref] = beginner.hafs_forms(STATE["hafs"], expected_for(ref))
+    return cache[ref]
+
+
+def check_beginner(audio_path: Path, ref: str) -> dict:
+    """The right words with the right harakat; see beginner.py."""
+    import torch
+
+    wave = read_audio(audio_path)
+    STATE["last_wave"] = wave
+    words = expected_for(ref)
+    reader = STATE["readers"][0]
+
+    def run(piece):
+        return reader._run(reader.model, piece)[0]
+
+    try:
+        probs = beginner.read_long(run, wave)
+    except torch.cuda.OutOfMemoryError:
+        torch.cuda.empty_cache()
+        probs = beginner.read_long(run, wave, window=8.0, overlap=3.0)
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    heard, frames, near = beginner.guesses(probs, STATE["vocab"])
+    seconds = wave.size / 16000
+    times = [round(f * seconds / len(probs), 3) for f in frames]
+    judged = beginner.judge(judge_words(words, " ".join(heard), times), words,
+                            heard, near, hafs_for(ref))
+    return {"heard": " ".join(heard), "seconds": round(seconds, 1),
+            "beginner": True, "judged": judged,
+            "arabic": " ".join(w["text"] for w in words),
+            "expected": " ".join(w["expected"] for w in judged),
+            "summary": beginner.summarise(judged)}
+
+
+def all_right(blob: bytes, ref: str, flagged: list) -> dict:
+    """Keep a reading that was correct though something in it was flagged:
+    what the next rule is made from, and tested on."""
+    row = keep(blob, ref, "none", "beginner: read correctly, flagged "
+               + (", ".join(flagged) or "nothing"), STATE["errorset"])
+    drills.Notes(STATE["errorset"]).save(row["id"], {
+        "ops": [], "confirmed": True, "beginner": True, "flagged": flagged})
+    return {"ok": True, "id": row["id"]}
+
+
+def check_all(audio_path: Path, ref: str, always: list = ()) -> dict:
+    """One recording through every checkpoint."""
+    wave = read_audio(audio_path)
+    STATE["last_wave"] = wave
+    return compare(STATE["readers"], wave, expected_for(ref), always)
+
+
+def drill_list() -> list:
+    """The mistakes to read out, with the ones already recorded marked."""
+    if "drills" not in STATE:
+        # Kept beside the recordings: they must go on meaning what they did
+        # when they were read, whatever becomes of the code that chose them.
+        kept = Path(STATE["errorset"]) / "prompts.json"
+        if not kept.exists():
+            first = drills.build(expected_for)
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            kept.write_text(json.dumps(first, ensure_ascii=False, indent=1),
+                            encoding="utf-8")
+        STATE["drills"] = json.loads(kept.read_text(encoding="utf-8"))
+    done = {note.get("drill") for note in
+            drills.Notes(STATE["errorset"]).load().values()}
+    return [{**d, "done": d["id"] in done} for d in STATE["drills"]]
+
+
+def recording_list() -> list:
+    """Every kept recording with its words and what is marked in it."""
+    notes = drills.Notes(STATE["errorset"])
+    said, out = notes.load(), []
+    for row in notes.recordings():
+        note = said.get(row["id"], {})
+        out.append({"id": row["id"], "ref": row["ref"], "note": row["note"],
+                    "words": drills.base_words(expected_for(row["ref"])),
+                    "ops": note.get("ops", []),
+                    "confirmed": bool(note.get("confirmed"))})
+    return out
+
+
+def annotate(recording: str, ops: list) -> dict:
+    notes = drills.Notes(STATE["errorset"])
+    row = next((r for r in notes.recordings() if r["id"] == recording), None)
+    if row is None:
+        raise ValueError("no such recording")
+    words = drills.base_words(expected_for(row["ref"]))
+    note = notes.load().get(recording, {})
+    note.update(ops=drills.clean_ops(ops, words), confirmed=True)
+    notes.save(recording, note)
+    return {"ok": True}
+
+
+def _drill(drill_id: str) -> dict:
+    drill = next((d for d in drill_list() if d["id"] == drill_id), None)
+    if drill is None:
+        raise ValueError("no such prompt")
+    return drill
+
+
+def listen_drill(blob: bytes, drill_id: str) -> dict:
+    """What the model heard in a take that has not been kept yet."""
+    drill = _drill(drill_id)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "take.webm"
+        path.write_bytes(blob)
+        wave = read_audio(path)
+    return {"words": drills.listen(
+        drill, expected_for(drill["ref"]), STATE["readers"][0].read(wave),
+        judge_words, lambda a, b: fold(a) == fold(b))}
+
+
+def keep_drill(blob: bytes, drill_id: str) -> dict:
+    drill = _drill(drill_id)
+    kind = {"none": "none", "letter": "wrong-letter",
+            "hafs": "wrong-letter"}.get(
+        drill["kind"], "wrong-vowel")
+    row = keep(blob, f"{drill['ref']}-{drill['ref']}", kind, drill["how"],
+               STATE["errorset"])
+    drills.Notes(STATE["errorset"]).save(row["id"], {
+        "ops": drill["ops"], "confirmed": True, "drill": drill_id})
+    return {"ok": True, "id": row["id"]}
 
 
 ERRORS = [
@@ -229,8 +410,35 @@ def _handler():
             self.end_headers()
             self.wfile.write(body)
 
+        def _try(self, make):
+            """A JSON answer, or the reason there is not one."""
+            try:
+                self._json(make())
+            except Exception as exc:
+                self._json({"error": f"{type(exc).__name__}: {exc}"})
+
         def do_GET(self):
             url = urlparse(self.path)
+            pages = {"/record": drills.RECORD_PAGE,
+                     "/annotate": drills.ANNOTATE_PAGE}
+            if url.path in pages:
+                self._send(200, pages[url.path].encode("utf-8"),
+                           "text/html; charset=utf-8")
+                return
+            if url.path == "/api/drills":
+                self._try(lambda: {"drills": drill_list()})
+                return
+            if url.path == "/api/recordings":
+                self._try(lambda: {"recordings": recording_list()})
+                return
+            if url.path == "/api/audio":
+                path = drills.Notes(STATE["errorset"]).audio(
+                    (parse_qs(url.query).get("id") or [""])[0])
+                if path is None or not path.exists():
+                    self._send(404, b"no such recording", "text/plain")
+                else:
+                    self._send(200, path.read_bytes(), "audio/webm")
+                return
             if url.path == "/api/live":
                 q = parse_qs(url.query)
                 sess = STATE.get("session")
@@ -277,13 +485,13 @@ def _handler():
             if url.path == "/api/text":
                 ref = (parse_qs(url.query).get("ref") or [""])[0]
                 try:
-                    phonemes, words = expected_for(ref)
+                    words = _phonemizer().analyse(ref).words
                     # The refs go too. Without them the preview can only
                     # print a run-on line: the ayah number belongs wherever
                     # the next word starts a new ayah, and that is not
                     # recoverable from the joined text.
-                    body = {"arabic": " ".join(w["text"] for w in words),
-                            "items": [{"text": w["text"], "ref": w["ref"]}
+                    body = {"arabic": " ".join(w.text for w in words),
+                            "items": [{"text": w.text, "ref": w.ref}
                                       for w in words],
                             "words": len(words)}
                 except Exception as exc:
@@ -298,11 +506,38 @@ def _handler():
 
         def do_POST(self):
             url = urlparse(self.path)
+            if url.path == "/api/right":
+                query = parse_qs(url.query)
+                body = self.rfile.read(
+                    int(self.headers.get("Content-Length") or 0))
+                self._try(lambda: all_right(
+                    body, (query.get("ref") or [""])[0],
+                    query.get("flagged") or []) if body
+                    else {"error": "no audio"})
+                return
+            if url.path in ("/api/annotate", "/api/drill",
+                            "/api/drill/listen"):
+                body = self.rfile.read(
+                    int(self.headers.get("Content-Length") or 0))
+                if url.path == "/api/drill/listen":
+                    which = (parse_qs(url.query).get("id") or [""])[0]
+                    with lock:
+                        self._try(lambda: listen_drill(body, which))
+                elif url.path == "/api/drill":
+                    which = (parse_qs(url.query).get("id") or [""])[0]
+                    self._try(lambda: keep_drill(body, which) if body
+                              else {"error": "no audio"})
+                else:
+                    def mark():
+                        asked = json.loads(body)
+                        return annotate(asked["id"], asked["ops"])
+                    self._try(mark)
+                return
             if url.path == "/api/live/start":
                 q = parse_qs(url.query)
                 ref = (q.get("ref") or [""])[0]
                 try:
-                    _, words = expected_for(ref)
+                    words = expected_for(ref)
                 except Exception as exc:
                     self._json({"error": str(exc)})
                     return
@@ -339,10 +574,12 @@ def _handler():
                 self._send(200, json.dumps(row, ensure_ascii=False).encode("utf-8"),
                            "application/json; charset=utf-8")
                 return
-            if url.path != "/api/check":
+            if url.path not in ("/api/check", "/api/all"):
                 self._send(404, b"not found", "text/plain")
                 return
-            ref = (parse_qs(url.query).get("ref") or [""])[0]
+            query = parse_qs(url.query)
+            ref = (query.get("ref") or [""])[0]
+            head = (query.get("head") or ["main"])[0]
             length = int(self.headers.get("Content-Length") or 0)
             blob = self.rfile.read(length)
             if not blob:
@@ -356,7 +593,11 @@ def _handler():
                     path = Path(tmp) / "clip.webm"
                     path.write_bytes(blob)
                     try:
-                        result = check(path, ref)
+                        result = (check_all(path, ref, query.get("said") or [])
+                                  if url.path == "/api/all"
+                                  else check_beginner(path, ref)
+                                  if query.get("beginner") and ref
+                                  else check(path, ref, head))
                     except Exception as exc:
                         result = {"error": f"{type(exc).__name__}: {exc}"}
             self._send(200, json.dumps(result, ensure_ascii=False).encode("utf-8"),
@@ -404,7 +645,8 @@ PAGE = r"""<!doctype html>
  .mushaf .w { padding: 0 .1em; border-radius: .25em; white-space: nowrap;
               cursor: default; }
  .mushaf .w.wrong { background: #fcebeb; color: #a32d2d; cursor: pointer; }
- .mushaf .w.minor { background: #faeeda; color: #854f0b; cursor: pointer; }
+ .mushaf .w.unread { opacity: .4; }
+ .w.minor { background: #faeeda; color: #854f0b; cursor: pointer; }
  /* The badge carries the number of the card below, so a flagged word in the
     middle of a page can be looked up without hunting. */
  .mushaf .num { font-family: system-ui, sans-serif; font-size: .4em;
@@ -487,6 +729,8 @@ PAGE = r"""<!doctype html>
  audio { width: 100%; margin-top: .6rem; height: 34px; }
 </style></head><body>
 <h1>Warsh check</h1>
+<p class="hint"><a href="/annotate">mark my recordings</a> &middot;
+ <a href="/record">read mistakes</a></p>
 <p class="lede">Recite, and see what the model heard. Two verdicts: every rule,
 and letters only. A flag that survives the tolerant reading is worth your
 attention &mdash; one that does not is the model holding you to a professional
@@ -501,7 +745,10 @@ reciter's tajweed.</p>
   <input id="ref" style="width:9rem" title="the span, editable">
   <button id="rec" class="rec">● record</button>
   <input type="file" id="file" accept="audio/*" style="max-width:13rem">
+  <label title="only harakat, shadda, hamza and Hafs readings; not makhraj or tajweed">
+    <input type="checkbox" id="beginner" checked> beginner</label>
   <button id="go" class="go">check</button>
+  <button id="all" title="read this recording with every checkpoint">all models</button>
   <button id="live">live</button>
   <span class="hint" id="status">ready</span>
 </div>
@@ -513,6 +760,9 @@ reciter's tajweed.</p>
   <button id="keep">save</button>
   <span class="hint" id="kept"></span>
 </div>
+<div class="card"><label class="hint" for="saved">my saved recordings:</label>
+  <select id="saved" style="max-width:100%"><option value="">choose one</option></select>
+  <div id="said"></div></div>
 <div id="out"></div>
 
 <script>
@@ -552,7 +802,39 @@ async function preview() {
 }
 for (const id of ['surah', 'from', 'to']) $(id).onchange = syncRef;
 $('ref').onchange = preview;
-loadSurahs();
+// ---- recordings already kept, with what was really said in them -------
+let saved = [], known = [];
+async function loadSaved() {
+  saved = (await (await fetch('/api/recordings')).json()).recordings || [];
+  $('saved').innerHTML = '<option value="">choose one</option>' + saved.map((r) =>
+    `<option value="${esc(r.id)}">${esc(r.ref.split('-')[0])} \u2014 ${
+      r.ops.length ? `${r.ops.length} mistake${r.ops.length > 1 ? 's' : ''}`
+      : r.confirmed ? 'read correctly' : 'not marked'}</option>`).join('');
+}
+function forget() { known = []; $('said').innerHTML = ''; $('saved').value = ''; }
+async function openSaved(id) {
+  const r = saved.find((x) => x.id === id);
+  if (!r) return;
+  $('saved').value = id;
+  const [a, b] = r.ref.split('-'), [s, v] = a.split(':');
+  $('surah').value = s; $('from').value = v;
+  $('to').value = (b || a).split(':')[1]; syncRef();
+  blob = await (await fetch('/api/audio?id=' + encodeURIComponent(id))).blob();
+  known = r.ops;
+  $('said').innerHTML = `<audio controls src="/api/audio?id=${
+    encodeURIComponent(id)}" style="margin-top:.6rem;max-width:100%"></audio>` + (known.length
+    ? known.map((o) => `<div>you said <b class="ph">${esc(o.to) || 'nothing'}</b>
+        instead of <b class="ph">${esc(o.from)}</b> in <span class="ar2" dir="rtl">${
+        esc(r.words.find((w) => w.ref === o.ref).text)}</span></div>`).join('')
+    : `<div class="hint">${r.confirmed ? 'marked as read correctly'
+      : 'nothing marked yet'}</div>`);
+  await $('all').onclick();
+}
+$('saved').onchange = (e) => openSaved(e.target.value);
+Promise.all([loadSurahs(), loadSaved()]).then(() => {
+  const id = new URLSearchParams(location.search).get('rec');
+  if (id) openSaved(id);
+});
 
 $('rec').onclick = async () => {
   if (media && media.state === 'recording') {
@@ -563,14 +845,14 @@ $('rec').onclick = async () => {
   media = new MediaRecorder(stream); chunks = [];
   media.ondataavailable = (e) => chunks.push(e.data);
   media.onstop = () => {
-    blob = new Blob(chunks, { type: media.mimeType });
+    blob = new Blob(chunks, { type: media.mimeType }); forget();
     stream.getTracks().forEach((t) => t.stop());
     $('status').textContent = `recorded ${(blob.size/1024).toFixed(0)} KB`;
   };
   media.start(); $('rec').textContent = '■ stop'; $('status').textContent = 'recording…';
 };
 
-$('file').onchange = (e) => { blob = e.target.files[0]; $('status').textContent = blob.name; };
+$('file').onchange = (e) => { forget(); blob = e.target.files[0]; $('status').textContent = blob.name; };
 
 const ERRORS = __ERRORS__;
 $('err').innerHTML = ERRORS.map(([v, t]) => `<option value="${v}">${t}</option>`).join('');
@@ -587,7 +869,8 @@ $('go').onclick = async () => {
   if (!blob) { $('status').textContent = 'record or choose a file first'; return; }
   $('status').textContent = 'checking…'; $('go').disabled = true;
   try {
-    const r = await fetch('/api/check?ref=' + encodeURIComponent($('ref').value.trim()),
+    const r = await fetch('/api/check?ref=' + encodeURIComponent($('ref').value.trim())
+                          + ($('beginner').checked ? '&beginner=1' : ''),
                           { method: 'POST', body: blob });
     draw(await r.json());
     $('status').textContent = 'done';
@@ -597,6 +880,72 @@ $('go').onclick = async () => {
   }
   $('go').disabled = false;
 };
+
+$('beginner').onchange = () => { if (blob && !$('go').disabled) $('go').click(); };
+
+async function allRight() {
+  const flagged = shown.filter((w) => w.verdict === 'wrong');
+  $('right').disabled = true;
+  try {
+    const r = await (await fetch('/api/right?ref='
+      + encodeURIComponent($('ref').value.trim())
+      + flagged.map((w) => '&flagged=' + encodeURIComponent(
+        `${w.ref} ${w.detail}`)).join(''), { method: 'POST', body: blob })).json();
+    if (r.error) throw new Error(r.error);
+    $('right').textContent = 'saved'; loadSaved();
+  } catch (e) { $('right').textContent = String(e); $('right').disabled = false; }
+}
+let shown = [];
+
+// ---- every checkpoint on one recording --------------------------------
+$('all').onclick = async () => {
+  if (!blob) { $('status').textContent = 'record or choose a file first'; return; }
+  $('status').textContent = 'running every model…'; $('all').disabled = true;
+  try {
+    const r = await fetch('/api/all?ref=' + encodeURIComponent($('ref').value.trim())
+                          + known.map((o) => '&said=' + encodeURIComponent(o.ref)).join(''),
+                          { method: 'POST', body: blob });
+    drawAll(await r.json());
+    $('status').textContent = 'done';
+  } catch (e) {
+    $('out').innerHTML = `<p class="err">${esc(e)}</p>`;
+    $('status').textContent = 'failed';
+  }
+  $('all').disabled = false;
+};
+
+function cellHTML(c, mistake) {
+  if (mistake && c) {
+    const hit = c.verdict !== 'ok';
+    return `<td><b style="color:var(${hit ? '--ok' : '--bad'})">${
+      hit ? '\u2713 caught it' : '\u2717 missed it'}</b>
+      <div class="ph">${esc(c.heard) || '(nothing)'}</div></td>`;
+  }
+  if (!c || c.verdict === 'ok') return '<td class="hint">&#10003;</td>';
+  return `<td><div class="tag ${c.verdict}">${esc(c.detail)}</div>
+    <div class="ph">${esc(c.heard) || '(nothing)'}</div></td>`;
+}
+
+function drawAll(d) {
+  if (d.error) { $('out').innerHTML = `<p class="err">${esc(d.error)}</p>`; return; }
+  const wrong = new Set(known.map((o) => o.ref));
+  const rows = d.rows.filter((r) => wrong.has(r.ref)
+    || r.cells.some((c) => c && c.verdict !== 'ok'));
+  let html = `<div class="card"><div style="overflow-x:auto"><table>
+    <tr><th></th>${d.models.map((m) => `<th>${esc(m.name)}<br>
+      <span class="hint">${m.main_flags} flagged</span>
+      </th>`).join('')}</tr>`;
+  for (const r of rows) {
+    html += `<tr><td class="ar2" dir="rtl" title="${esc(r.ref)}">${esc(r.text)}</td>${
+      r.cells.map((c) => cellHTML(c, wrong.has(r.ref))).join('')}</tr>`;
+  }
+  html += `</table></div><div class="hint">${d.total - rows.length} of ${
+    d.total} other words were flagged by no model.</div>`;
+  html += '<details><summary>phonemes</summary>' + d.models.map((m) =>
+    `<div class="row"><b>${esc(m.name)}</b><span class="ph">${esc(m.heard)}</span></div>`
+    ).join('') + '</details>';
+  $('out').innerHTML = html + '</div>';
+}
 
 // ---- live mode -------------------------------------------------------
 // Raw PCM, not MediaRecorder: a WebM chunk after the first has no header and
@@ -750,7 +1099,7 @@ function mushafHTML(judged) {
     }
 
     let badge = '';
-    if (w.verdict !== 'ok') {
+    if (w.verdict !== 'ok' && w.verdict !== 'unread') {
       fixes.push(w);
       badge = `<span class="num ${w.verdict}">${fixes.length}</span>`;
     }
@@ -800,16 +1149,21 @@ function draw(d) {
     const clean = s.wrong === 0;
     html += `<div class="summary ${clean ? 'clean' : 'flagged'}">${s.line}</div>`;
     const page = mushafHTML(d.judged);
+    shown = d.judged;
+    if (d.beginner) html += `<div class="row"><button id="right" onclick="allRight()">${
+      s.wrong ? 'I read it all right: save these wrong flags'
+              : 'save this reading as correct'}</button></div>`;
     html += `<div class="mushaf" lang="ar">${page.html}</div>`;
     html += `<div class="legend">
-      <span><i style="background:#fcebeb;color:#a32d2d">&#1603;&#1604;&#1605;&#1577;</i> a different word</span>
-      <span><i style="background:#faeeda;color:#854f0b">&#1603;&#1604;&#1605;&#1577;</i> madd, tanween or the ending</span>
+      <span><i style="background:#fcebeb;color:#a32d2d">&#1603;&#1604;&#1605;&#1577;</i> wrong word, letter or vowel</span>
+      ${d.beginner ? '' : `<span><i style="background:#faeeda;color:#854f0b">&#1603;&#1604;&#1605;&#1577;</i> check this: ɛ:, madd, tanween or the ending</span>`}
       <span><i style="background:#f1efe8;color:#5f5e5a">&#1608;&#1602;&#1601;</i> you stopped here &mdash; fine, not counted</span>
       <span>numbers point to the details below</span>
       </div>`;
     html += `<div class="hint">
-      ${s.wrong} word(s) differ &middot; ${s.madd} differ on madd or tanween only
-      &middot; ${s.words - s.wrong - s.madd} exact.
+      ${d.beginner ? 'Beginner: harakat, shadda, hamza and Hafs readings only.'
+        : `${s.wrong} word(s) differ &middot; ${s.madd} to check (ɛ:, madd, tanween)
+      &middot; ${s.words - s.wrong - s.madd} exact.`}
       Click any marked word to hear what you said there.</div>`;
     if (page.fixes.length) {
       html += '<details open><summary>what differed, word by word</summary><table>';
@@ -851,6 +1205,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--model", default="Haitam03/warsh-ctc-v1")
     parser.add_argument("--port", type=int, default=8900)
     parser.add_argument("--device", default=None)
+    parser.add_argument("--compare", nargs="*", default=[], metavar="MODEL",
+                        help="more checkpoints, for the 'all models' button")
     parser.add_argument("--errorset", default="out/errorset",
                         help="where kept recordings and their annotations go")
     args = parser.parse_args(argv)
@@ -860,7 +1216,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"loading {args.model} ...", flush=True)
     model, vocab, extractor = load_model(args.model)
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    if device.startswith("cuda") and args.compare:
+        model.half()                 # room for a second model beside it
     model.to(device)
+    STATE["readers"] = [Reader(args.model, (model, vocab, extractor))] + [
+        Reader(source) for source in args.compare]
     STATE.update(model=model, vocab=vocab, extractor=extractor, device=device,
                  errorset=args.errorset)
     print(f"{len(vocab)} symbols, device {device}")

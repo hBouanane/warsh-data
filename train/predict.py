@@ -125,7 +125,11 @@ def _logits(model, features, device: str):
     """The winning token per frame, on one device."""
     import torch
 
-    moved = {k: v.to(device) for k, v in features.items()}
+    # The model may be held at half precision to leave room for others.
+    dtype = next((p.dtype for p in model.parameters()), torch.float32) \
+        if hasattr(model, "parameters") else torch.float32
+    moved = {k: v.to(device, dtype) if v.is_floating_point() else v.to(device)
+             for k, v in features.items()}
     with torch.no_grad():
         logits = model(**moved).logits
     ids = logits.argmax(-1)[0].cpu().tolist()
@@ -171,12 +175,13 @@ def transcribe_timed(model, vocab: Vocab, extractor, wave: np.ndarray,
         seconds = wave.size / SAMPLE_RATE
         print(f"  (no room on the {device} for {seconds:.0f}s; using the cpu)")
         torch.cuda.empty_cache()
-        model.to("cpu")
+        dtype = next(model.parameters()).dtype
+        model.to("cpu", torch.float32)
         try:
             ids = _logits(model, features, "cpu")
         finally:
             try:
-                model.to(device)
+                model.to(device, dtype)
             except Exception:
                 pass
 

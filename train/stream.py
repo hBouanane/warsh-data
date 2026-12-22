@@ -307,14 +307,16 @@ class Session:
             heard, times = transcribe_timed(self.model, self.vocab,
                                             self.extractor, window,
                                             self.device)
-            judged = judge_words(self.words[at - back:], heard, times)
+            # Fixed for the pass: ``at`` advances below as words settle.
+            base = at - back
+            judged = judge_words(self.words[base:], heard, times)
 
             last_end = None
             settled_any = False
             for i, w in enumerate(judged):
                 if not w.get("heard") or "end" not in w:
                     break
-                index = at - back + i
+                index = base + i
                 if index < 0:
                     continue
                 # The final window of the recording has nothing after it, so

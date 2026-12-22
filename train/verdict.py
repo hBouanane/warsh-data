@@ -34,8 +34,9 @@ six.
 
 from __future__ import annotations
 
-import difflib
 from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
 
 VOWELS = {"a", "i", "u", "a:", "i:", "u:", "aˤ:", "ɛ:"}
 
@@ -74,7 +75,7 @@ STRICT = {"sˤ", "dˤ", "tˤ", "ðˤ", "sˤsˤ", "dˤdˤ", "tˤtˤ", "ðˤðˤ",
 """Never folded away. Saad is not seen, and a hamza is not optional."""
 
 PAUSE = "|"
-"""The stop, which is reported to nobody.
+"""The stop, which is not itself an error.
 
 It used to be in STRICT, and that was wrong, because it confused the two jobs
 the token has. In the *label* it is essential: a reciter who stops drops the
@@ -90,8 +91,9 @@ recitation, which is the thing that must be rare. It is also unreliable in
 the one place it is most tempting to use: every training clip ends at a stop,
 so a stop at the end of a recording says only that the audio ended.
 
-So the token exists so that *vowels* can be judged, and is itself never
-judged. ALLOPHONES folds it away for both sides of the comparison.
+So the token decides which form of a word the reciter is held to -- the one
+they stopped on, and the one they began from after it -- and is itself never
+judged. The forms come from the phonemiser (see forms.py), not from rules here.
 """
 
 
@@ -128,133 +130,253 @@ def shorten(tokens: Sequence[str]) -> List[str]:
     return [LENGTH.get(t, t) for t in fold(tokens)]
 
 
-NASALS = {"n", "m"}
+JOIN, START, STOP = "join", "start", "stop"
+STATES = [(i, o) for i in (JOIN, START) for o in (JOIN, STOP)]
 
 
-SHORT_VOWELS = {"a", "i", "u"}
+def forms_of(word: Dict[str, object]) -> Dict[Tuple[str, str], List[str]]:
+    """The word's four forms as token lists; see ``forms.word_forms``.
 
-
-def _drop_restart_hamza(expected: Sequence[str],
-                        heard: Sequence[str]) -> List[str]:
-    """Take off the hamza a word gains by being started after a stop.
-
-    Hamzat wasl is elided when the reciter reads on and sounded when they
-    begin from it. The reference carries the continuous form -- the previous
-    word ends in the wasl vowel and this one starts at its consonant -- so a
-    reciter who stops and begins again says one sound the reference does not
-    carry, correctly. Reported as written it is "added ʔ", a false alarm on
-    the most ordinary thing anyone does: stopping at the end of an ayah and
-    starting the next.
-
-    Only where the word does not already begin with a hamza of its own,
-    which is a letter and has to keep being judged.
+    A word that comes with only its phonemes is taken to sound the same in
+    every position.
     """
-    tokens = list(heard)
-    if len(tokens) < 2 or tokens[0] not in ("ʔ", "ʔ̞"):
-        return tokens
-    if tokens[1] not in SHORT_VOWELS:
-        return tokens
-    want = fold(expected)
-    if want and want[0] == "ʔ":
-        return tokens
-    return tokens[2:]
+    given = word.get("forms") or {}
+    return {s: str(given.get(s, word["phonemes"])).split() for s in STATES}
 
 
-def _only_final_nasal(want: Sequence[str], got: Sequence[str]) -> bool:
-    """Whether the sole difference is a nasal at the end of the word.
+# ---------------------------------------------------------------- alignment
 
-    That is tanween, and tanween drops at a stop: a reciter who pauses on
-    a word says it without the final n, correctly. The same n in the middle
-    of a word is a letter and is not covered here.
+INSERT, DELETE = 1.0, 1.0
+SILENT = 0.3
+"""Qalqalah coming or going. It is never judged, so it should not steer."""
+
+STRAY_STOP = 6.0
+"""A stop heard inside a word rather than after one. Dearer than any ending
+a reciter could wrongly sound before it, or ``ahadun |`` would be read as the
+joined form with a stop floating after it instead of as a bad stop."""
+
+RUN, RUN_EACH = 1.5, 0.4
+"""A passage the reference does not have: a basmala, a phrase said again.
+
+Charged once and then little per sound. At full price for every sound it is
+cheaper to pass the passage off as badly said versions of the words around
+it, and one basmala marks every word of the surah wrong.
+"""
+
+SKIP, SKIP_WORD, SKIP_EACH = 0.5, 0.2, 0.3
+"""Words not read at all, for the same reason: a reciter who jumps an ayah
+should find that ayah missing and the next one untouched. SKIP is charged once
+for the whole jump, because the text repeats itself: where two ayat share a
+phrase, one jump is likelier than two either side of it."""
+
+UNREAD = 0.25
+"""Per phoneme of the reference left over when the recording ends."""
+
+
+def _distance(want: str, got: str) -> float:
+    if want == got:
+        return 0.0
+    if PAUSE in (want, got):
+        return float("inf")
+    a, b = ALLOPHONES.get(want, want), ALLOPHONES.get(got, got)
+    if a == b:
+        return 0.1
+    if a is None or b is None:
+        return DELETE + INSERT
+    if (a in VOWELS) != (b in VOWELS):
+        return DELETE + INSERT
+    if a in VOWELS:
+        return 0.3 if LENGTH.get(a, a) == LENGTH.get(b, b) else 0.7
+    return 1.4
+
+
+def _align(forms: Sequence[Dict[Tuple[str, str], List[str]]],
+           got: Sequence[str]) -> List[Tuple[Tuple[str, str], List[int]]]:
+    """``(state, heard positions)`` for each word reached.
+
+    One shortest path through the whole recitation, choosing for every word
+    which of its forms was said along with where. The choice is not free: a
+    word can only be in its stopped form if a stop was heard there, and only
+    a stopped word is followed by one begun from rest. So the stop decides
+    which form each side of it is held to, and nothing else does.
+
+    The recording may begin or end mid-passage (live mode reads it through a
+    window), so the first word may be in either state, and the end of the
+    audio may stand in for a stop.
     """
-    if list(want[:-1]) != list(got) or not want:
-        return False
-    return want[-1] in NASALS
+    n = len(got)
+    same = lambda a, b: a == b or abs(a - b) < 1e-6
+    paid = np.array([0.0] + [STRAY_STOP if t == PAUSE else
+                             SILENT if t == "Q" else INSERT for t in got])
+    paid = np.cumsum(paid)
+    # Before the first word nothing is due yet, so a stop there is no fault.
+    opening = np.arange(n + 1) * RUN_EACH
+    between = np.cumsum([0.0] + [STRAY_STOP if t == PAUSE else RUN_EACH
+                                 for t in got])
+    against: Dict[str, np.ndarray] = {}
+
+    def extend(row):
+        """Let sounds the reference does not have be heard at this point."""
+        return np.minimum.accumulate(row - paid) + paid
+
+    def enter(row, run):
+        """Arrive at a word, having perhaps said something else on the way."""
+        return np.minimum(
+            extend(row), np.minimum.accumulate(row + RUN - run) + run)
+
+    def step(row, token):
+        if token not in against:
+            against[token] = np.array([_distance(token, t) for t in got])
+        out = np.full(n + 1, np.inf)
+        if token == PAUSE:
+            out[n] = row[n]                       # the end of the audio
+        else:
+            out = row + (SILENT if token == "Q" else DELETE)
+        out[1:] = np.minimum(out[1:], row[:-1] + against[token])
+        return extend(out)
+
+    origin = np.full(n + 1, np.inf)
+    origin[0] = 0.0
+    entry = {JOIN: origin, START: origin}
+    jumped = {JOIN: np.full(n + 1, np.inf), START: np.full(n + 1, np.inf)}
+    tables, ends = [], []
+    left = [len(f[JOIN, JOIN]) for f in forms]
+    unread = sum(left)
+    for word, size in zip(forms, left):
+        table = {}
+        run = between if tables else opening
+        for state in STATES:
+            tokens = word[state] + ([PAUSE] if state[1] == STOP else [])
+            rows = [enter(entry[state[0]], run)]
+            for token in tokens:
+                rows.append(step(rows[-1], token))
+            table[state] = (tokens, rows)
+        skip = SKIP_WORD + SKIP_EACH * size
+        tables.append((table, entry, run, jumped))
+        # Skipping a word leaves the reciter as they were: from rest, or not.
+        jumped = {e: np.minimum(entry[e] + SKIP, jumped[e]) + skip
+                  for e in (JOIN, START)}
+        entry = {
+            nxt: np.minimum(np.minimum(table[JOIN, o][1][-1],
+                                       table[START, o][1][-1]), jumped[nxt])
+            for nxt, o in ((JOIN, JOIN), (START, STOP))}
+        unread -= size
+        ends.append(min(entry[JOIN][n], entry[START][n]) + UNREAD * unread)
+
+    # Walk back. Where costs tie, a sound between two words goes to the later
+    # one: it was said on the way into it.
+    k, j = int(np.argmin(ends)), n
+    out: List[Tuple[Tuple[str, str], List[int]]] = []
+    exits, jumping = (JOIN, STOP), False
+    leaves = [t[3] for t in tables[1:]] + [jumped]
+    while k >= 0:
+        table, entry, run, already = tables[k]
+        state = min((s for s in STATES if s[1] in exits),
+                    key=lambda s: table[s][1][-1][j])
+        passed = min((JOIN if o == JOIN else START for o in exits),
+                     key=lambda e: leaves[k][e][j])
+        if jumping or leaves[k][passed][j] < table[state][1][-1][j]:
+            out.append(((passed, JOIN), []))
+            exits = (JOIN,) if passed == JOIN else (STOP,)
+            jumping = bool(already[passed][j] < entry[passed][j] + SKIP)
+            k -= 1
+            continue
+        tokens, rows = table[state]
+        r, where = len(tokens), []
+        while r:
+            here = rows[r][j]
+            token = tokens[r - 1]
+            if j and same(here, rows[r - 1][j - 1] + against[token][j - 1]):
+                where.append(j - 1)
+                r, j = r - 1, j - 1
+            elif j and same(here, rows[r][j - 1] + paid[j] - paid[j - 1]):
+                where.append(j - 1)
+                j -= 1
+            else:
+                r -= 1
+        # Then back over whatever was said before the word itself.
+        came = entry[state[0]][:j + 1]
+        began = int(np.argmin(np.minimum(
+            came + paid[j] - paid[:j + 1],
+            came + np.where(np.arange(j + 1) < j, RUN, 0.0)
+            + run[j] - run[:j + 1]) + np.arange(j + 1) * 1e-7))
+        where.extend(range(j - 1, began - 1, -1))
+        j = began
+        out.append((state, where[::-1]))
+        exits = (JOIN,) if state[0] == JOIN else (STOP,)
+        k -= 1
+    return out[::-1]
 
 
-def _stops_after(heard: Sequence[str]) -> bool:
-    """Whether the stop falls at the *end* of this word.
+# ----------------------------------------------------------------- verdict
 
-    Position is the whole question. A stop before a word says nothing about
-    that word -- the reciter paused and then said it, which is not an error
-    of any kind -- while a stop after it decides whether its ending should
-    have been dropped. Asking only whether a stop appears anywhere read a
-    leading one as a trailing one: it reported "stopped here without dropping
-    the ending" on the word *after* the pause, whose ending had not been
-    reached, and passed the word actually stopped on as correct. One false
-    alarm and one miss from the same line.
+IMALA = "ɛ:"
+
+
+def _imala(expected: Sequence[str], said: Sequence[str]) -> Optional[str]:
+    """What to say if the only fault is ``ɛ:`` read as ``a:``, or the reverse.
+
+    Its own case because the two are near neighbours: a reader and a model can
+    both be unsure which it was, so it is raised as something to check.
     """
-    tokens = list(heard)
-    return bool(tokens) and tokens[-1] == PAUSE
+    plain = lambda ts: [LENGTH[t] if t in ("a:", IMALA) else t for t in ts]
+    want, got = fold(expected), fold(said)
+    if want == got or plain(want) != plain(got):
+        return None
+    for a, b in zip(want, got):
+        if a != b and IMALA in (a, b):
+            return (f"check your {IMALA} here: it sounded like {b}"
+                    if a == IMALA else f"sounded like {IMALA}, not {a}")
+    return None
 
 
-def _pausal(expected: Sequence[str], heard: Sequence[str]) -> bool:
-    """Whether the word is the expected one said in its pausal form.
+def _wrong_vowels(expected: Sequence[str], said: Sequence[str]) -> List[str]:
+    """``i instead of a`` for each vowel of the wrong quality."""
+    want, got = shorten(expected), shorten(said)
+    if len(want) != len(got):
+        return []
+    return [f"{b} instead of {a}" for a, b in zip(want, got)
+            if a != b and a in VOWELS and b in VOWELS]
 
-    A stop drops the final short vowel, so the word read at a waqf is one
-    token shorter than the same word read on. That is correct Arabic, not a
-    missing vowel, and it is only correct where a stop was actually heard --
-    which is the one thing the stop token is good for.
+
+def word_verdict(forms: Dict[Tuple[str, str], Sequence[str]],
+                 state: Tuple[str, str],
+                 heard: Sequence[str]) -> Tuple[str, str]:
+    """``(outcome, detail)`` for one word, held to the form it was due.
+
+    If it is not that form but is one of the others, the word is right and
+    the joining is not: a stop with the ending still sounded, say. Which
+    ending that is never has to be known here.
     """
-    if not _stops_after(heard):
-        return False
-    want, got = fold(expected), fold(heard)
-    if not want or want[-1] not in VOWELS:
-        return False
-    # More than one token can go. "ahadun" read into the next ayah carries
-    # the tanween and then the wasl vowel that joins it -- u n i -- and a
-    # reciter who stops says "ahad" for all three. Comparing against one
-    # dropped vowel only, the word came back wrong for being read correctly.
-    # Every intermediate form counts, not just the shortest: how much goes
-    # depends on where the reader stopped.
-    trimmed = list(want)
-    while trimmed and trimmed[-1] in SHORT_VOWELS:
-        trimmed = trimmed[:-1]
-        if got == trimmed:
-            return True
-    return False
+    said = [t for t in heard if t != PAUSE]
+    expected = forms[state]
+    if fold(expected) == fold(said):
+        return "ok", ""
 
+    tilted = _imala(expected, said)
+    if tilted:
+        return "minor", tilted
 
-def _stopped_on_a_vowel(expected: Sequence[str], heard: Sequence[str]) -> bool:
-    """Whether the reciter stopped here with the word's ending still sounded.
+    # Nearest first, so the fault named is the one side that is wrong.
+    others = sorted((s for s in STATES if s != state),
+                    key=lambda s: (s[0] != state[0]) + (s[1] != state[1]))
+    for same in (fold, shorten):
+        if same is shorten and shorten(expected) == shorten(said):
+            return "minor", "held a different length"
+        for other in others:
+            if said and same(forms[other]) == same(said):
+                if other[1] != state[1]:
+                    return "minor", (
+                        "stopped here without dropping the ending"
+                        if state[1] == STOP else
+                        "read with its stopping form, but no stop was heard")
+                return "minor", (
+                    "started here with its joined form"
+                    if state[0] == START else
+                    "read with its starting form, but no stop came before it")
 
-    A stop takes the pausal form. Stopping on a sounded vowel is the one thing
-    about a stop that is worth reporting, and it is the opposite of _pausal:
-    there the vowel is gone and a stop was heard, which is right; here the
-    vowel is there and a stop was heard, which is not.
-
-    It only fires where the reference carries on -- a word mid-phrase, whose
-    continuous form ends in a short vowel. The last word of a recitation is
-    already in its pausal form, so it cannot match.
-    """
-    if not _stops_after(heard):
-        return False
-    want, got = fold(expected), fold(heard)
-    return bool(want) and want[-1] in VOWELS and got == want
-
-
-def word_verdict(expected: Sequence[str],
-                 heard: Sequence[str],
-                 after_stop: bool = False) -> Tuple[str, str]:
-    """``(outcome, detail)`` for one word.
-
-    ``after_stop`` says the reciter began this word from silence, which
-    changes what counts as correct at its start.
-    """
-    if after_stop:
-        heard = _drop_restart_hamza(expected, heard)
-    want_bones, got_bones = skeleton(expected), skeleton(heard)
+    want_bones, got_bones = skeleton(expected), skeleton(said)
     if want_bones != got_bones:
-        if _only_final_nasal(want_bones, got_bones):
-            # The detail always claimed this was correct at a stop without
-            # being able to see one. Now it can: with a stop heard there is
-            # nothing to report, and without one the reader dropped an
-            # ending mid-flow, which is worth saying.
-            if _stops_after(heard):
-                return "ok", ""
-            return "minor", "tanween dropped with no stop heard"
-        if _only_final_nasal(got_bones, want_bones):
-            return "minor", "tanween sounded -- correct when continuing"
         lost = [t for t in want_bones if t not in got_bones]
         added = [t for t in got_bones if t not in want_bones]
         if added and not lost:
@@ -262,19 +384,13 @@ def word_verdict(expected: Sequence[str],
         if lost and not added:
             return "wrong", f"missing {' '.join(lost)}"
         return "wrong", "a different word"
-
-    if _pausal(expected, heard):
-        return "ok", ""
-    if _stopped_on_a_vowel(expected, heard):
-        return "minor", "stopped here without dropping the ending"
-    if shorten(expected) == shorten(heard):
-        if fold(expected) == fold(heard):
-            return "ok", ""
-        return "minor", "held a different length"
-    return "minor", "the madd differs"
+    vowels = _wrong_vowels(expected, said)
+    if vowels:
+        return "wrong", f"wrong vowel: {', '.join(vowels)}"
+    return "minor", "a vowel was left out or added"
 
 
-def judge_words(words: Sequence[Dict[str, str]], heard: str,
+def judge_words(words: Sequence[Dict[str, object]], heard: str,
                 times: Optional[Sequence[float]] = None
                 ) -> List[Dict[str, object]]:
     """Attribute the heard phonemes to the reference words, then judge each.
@@ -284,97 +400,26 @@ def judge_words(words: Sequence[Dict[str, str]], heard: str,
     and aligning each separately would let one insertion shift every
     following word.
     """
-    spans, pos = [], 0
-    for word in words:
-        n = len(word["phonemes"].split())
-        spans.append((pos, pos + n))
-        pos += n
-
-    want = " ".join(w["phonemes"] for w in words).split()
     got = heard.split()
+    forms = [forms_of(w) for w in words]
 
-    # expected position -> the heard tokens aligned to it
-    # Indices rather than tokens, so each word can also be given the span of
-    # audio it was heard in -- a flagged word the reciter cannot replay is
-    # one they have to take on trust.
-    mapped: List[List[int]] = [[] for _ in want]
-    trailing: List[int] = []
-    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
-            a=want, b=got, autojunk=False).get_opcodes():
-        if tag in ("equal", "replace"):
-            for k, idx in enumerate(range(i1, i2)):
-                lo = j1 + k
-                if lo < j2:
-                    mapped[idx].append(lo)
-            for extra in range(j1 + (i2 - i1), j2):
-                if i2 - 1 < len(mapped):
-                    mapped[i2 - 1].append(extra)
-        elif tag == "insert":
-            # A stop goes to the word it follows, every other inserted sound
-            # to the word it precedes. An added phoneme belongs where it was
-            # said, but a stop is a boundary: it marks the end of the word
-            # just finished, and attaching it forward both invents an error
-            # on the next word and hides the real one on the last.
-            for idx in range(j1, j2):
-                if got[idx] == PAUSE and i1 > 0:
-                    mapped[i1 - 1].append(idx)
-                elif i1 < len(mapped):
-                    mapped[i1].insert(0, idx)
-                else:
-                    trailing.append(idx)
-    if trailing and mapped:
-        mapped[-1] += trailing
-
-    # One list of heard positions per word, before any of it is judged, so a
-    # stop can be allowed to end its word.
-    places = [[i for group in mapped[lo:hi] for i in group]
-              for lo, hi in spans]
-
-    # A stop is only ever the last thing in a word. Two ways it lands wrong:
-    # the aligner can leave it at the head of the following word (a stop plus
-    # a restart hamza reads as a replacement, not an insertion, so it goes
-    # forward with the rest), or it can keep tokens after it that were said
-    # once the silence was over. Both lose the pausal reading -- the word
-    # comes back "a different word" for having been recited correctly.
-    #
-    # Settled rather than swept once, because moving a stop back can leave
-    # the word that received it with tokens after a stop, which then have to
-    # move forward in their turn.
-    def _is_stop(i: int) -> bool:
-        return i < len(got) and got[i] == PAUSE
-
-    for _ in range(len(places) + 1):
-        moved = False
-        for n in range(len(places)):
-            # A stop at the head belongs to the word just finished.
-            while n and places[n] and _is_stop(places[n][0]):
-                places[n - 1].append(places[n].pop(0))
-                moved = True
-            # Anything after a stop was said after the silence.
-            here = places[n]
-            stop = max((k for k, i in enumerate(here) if _is_stop(i)),
-                       default=None)
-            if n + 1 < len(places) and stop is not None and stop < len(here) - 1:
-                places[n + 1] = here[stop + 1:] + places[n + 1]
-                places[n] = here[:stop + 1]
-                moved = True
-        if not moved:
-            break
+    # Live mode passes everything still to come, which can be a whole surah
+    # against a few seconds of audio. Words that far off were not reached.
+    reach, size = 0, 0
+    while reach < len(forms) and size <= 3 * len(got) + 60:
+        size += len(forms[reach][JOIN, JOIN])
+        reach += 1
+    placed = _align(forms[:reach], got) if got and forms else []
 
     out = []
-    for n, (word, (lo, hi)) in enumerate(zip(words, spans)):
-        expected = word["phonemes"].split()
-        where = places[n]
-        heard_here = [got[i] for i in where if i < len(got)]
-        began_after_stop = bool(
-            n and places[n - 1]
-            and got[places[n - 1][-1]] == PAUSE
-            and places[n - 1][-1] < len(got))
-        outcome, detail = word_verdict(expected, heard_here, began_after_stop)
+    for n, word in enumerate(words):
+        state, where = placed[n] if n < len(placed) else ((JOIN, JOIN), [])
+        heard_here = [got[i] for i in where]
+        outcome, detail = word_verdict(forms[n], state, heard_here)
         entry = {"text": word["text"], "ref": word.get("ref"),
                  "verdict": outcome, "detail": detail,
-                 "expected": " ".join(expected),
-                 "heard": " ".join(heard_here)}
+                 "expected": " ".join(forms[n][state]),
+                 "heard": " ".join(heard_here), "sounds": list(where)}
         if times and where:
             first = min(where)
             last = max(where)
@@ -396,7 +441,7 @@ def summarise(judged: Sequence[Dict[str, object]]) -> Dict[str, object]:
         line = "Every word matched."
     elif not wrong:
         line = (f"All {len(judged)} words were the right words. "
-                f"{len(madd)} differ on length or tanween only.")
+                f"{len(madd)} to check (ɛ:, length or tanween).")
     else:
         names = ", ".join(str(w["text"]) for w in wrong[:3])
         line = f"{len(wrong)} word(s) differ: {names}"
