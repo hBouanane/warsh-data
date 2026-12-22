@@ -71,3 +71,30 @@ def test_clips_across_different_recordings_are_never_joined():
     rows = [clip("a", 2, "b a |", src="r/001", start=0, end=2),
             clip("b", 2, "d a |", src="r/002", start=2, end=4)]
     assert B.joined_runs(rows, 7.0) == []
+
+
+def test_a_clip_heard_longer_than_its_label_is_dropped(tmp_path):
+    """The label of a segment was built by matching a transcript to the text,
+    so where the transcript missed words the label missed them too --
+    align_distance compares those two against each other and never against
+    the audio, so it cannot see it. Both agree and both are short.
+    """
+    scored = tmp_path / "scores.jsonl"
+    scored.write_text(
+        '{"segment_id": "over", "heard": "a b c d e f g h", "expected": "g h"}\n'
+        '{"segment_id": "fine", "heard": "a b c", "expected": "a b c"}\n'
+        '{"segment_id": "wrong", "heard": "x y z", "expected": "a b c"}\n',
+        encoding="utf-8")
+    found = B.uncovered(scored, extra=4)
+    assert set(found) == {"over"}
+
+
+def test_a_clip_the_model_simply_gets_wrong_is_kept(tmp_path):
+    """Dropping those would leave a set that measures nothing. Only length
+    counts, which a wrong guess does not inflate."""
+    scored = tmp_path / "scores.jsonl"
+    scored.write_text(
+        '{"segment_id": "allwrong", "heard": "x y z p q", "expected": "a b c d e"}\n'
+        '{"segment_id": "short", "heard": "a", "expected": "a b c d e f g"}\n',
+        encoding="utf-8")
+    assert B.uncovered(scored, extra=4) == {}

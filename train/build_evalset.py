@@ -67,6 +67,39 @@ def label_is_sound(clip: dict) -> Optional[str]:
     return None
 
 
+def uncovered(scored: Path, extra: int) -> Dict[str, str]:
+    """Clips whose label does not cover their audio, from a scoring pass.
+
+    The label of a segment was built by matching a transcript to the text, so
+    where the transcript missed words the label missed them too -- and
+    ``align_distance``, which compares those two against each other and never
+    against the audio, cannot see it. Both agree; both are short of what was
+    recited.
+
+    They are found by hearing more than the label holds. Not by scoring
+    badly: a clip the model simply gets wrong must stay, or the set measures
+    nothing. Only length, which a wrong guess does not inflate -- CTC emits
+    roughly as many tokens as it hears -- and which can be checked by eye on
+    any clip the list names.
+
+    Filtering an evaluation set with the model it will judge is circular, so
+    this is kept to the one failure that is visible without trusting the
+    model's opinion, the dropped clips are written down by name, and the
+    score before and after is reported.
+    """
+    out = {}
+    with scored.open(encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            over = len(row["heard"].split()) - len(row["expected"].split())
+            if over >= extra:
+                out[row["segment_id"]] = (
+                    f"heard {over} tokens more than the label holds")
+    return out
+
+
 def single_clips(rows: Sequence[dict], seconds: float) -> List[dict]:
     """Clean, short, label-checked clips, with the reason kept on each."""
     out = []
@@ -173,6 +206,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--join-most", type=int, default=3,
                         help="longest run to join (default: 3)")
     parser.add_argument("--no-join", action="store_true")
+    parser.add_argument("--scored", metavar="PATH",
+                        help="a scoring pass over this set, used to drop "
+                             "clips whose label does not cover their audio")
+    parser.add_argument("--max-extra", type=int, default=4,
+                        help="tokens heard beyond the label before a clip is "
+                             "treated as uncovered (default: 4)")
     args = parser.parse_args(argv)
 
     rows = read(Path(args.data) / f"{args.split}.jsonl")
@@ -193,6 +232,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     singles = single_clips(rows, args.seconds)
     joins = [] if args.no_join else joined_runs(rows, args.seconds, args.join_most)
 
+    dropped: Dict[str, str] = {}
+    if args.scored:
+        dropped = uncovered(Path(args.scored), args.max_extra)
+        before = len(singles)
+        singles = [c for c in singles if c["example_id"] not in dropped]
+        joins = [c for c in joins
+                 if not any(p in dropped for p in c.get("parts", []))]
+        print(f"dropped {before - len(singles)} clip(s) whose label does not "
+              f"cover their audio, named in uncovered.txt")
+        print()
+
     summary = {"singles": report("singles", singles)}
     if joins:
         summary["joined"] = report("joined", joins)
@@ -208,6 +258,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 handle.write(json.dumps(clip, ensure_ascii=False) + "\n")
         print(f"wrote {path}")
 
+    if dropped:
+        (out_dir / "uncovered.txt").write_text(
+            "".join(f"{k}\t{v}\n" for k, v in sorted(dropped.items())),
+            encoding="utf-8")
+        print(f"wrote {out_dir / 'uncovered.txt'}")
+        summary["dropped_uncovered"] = len(dropped)
+        summary["max_extra"] = args.max_extra
     summary["built_from"] = str(Path(args.data) / f"{args.split}.jsonl")
     summary["seconds"] = args.seconds
     (out_dir / "manifest.json").write_text(
