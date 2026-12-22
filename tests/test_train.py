@@ -740,84 +740,85 @@ def test_a_cut_clip_stops_somewhere_different_each_epoch():
     assert len(seen) >= 5
 
 
-def test_encoder_moves_slower_than_a_fresh_head():
-    """--encoder-lr splits the parameters, and warmup scales both groups."""
+def test_the_encoder_is_held_still_then_let_go():
+    """A reinitialised head's first gradients are nearly random, and applied
+    to a trained encoder at a rate that suits the head they warp the
+    features it already has. So it is frozen until the head is worth
+    fine-tuning against."""
     import torch
-    from transformers import get_linear_schedule_with_warmup
-    build_optimizer = train_ctc.build_optimizer
-    head_and_encoder = train_ctc.head_and_encoder
 
     class Tiny(torch.nn.Module):
         def __init__(self):
             super().__init__()
             self.encoder = torch.nn.Linear(4, 4)
             self.lm_head = torch.nn.Linear(4, 3)
+            self.early_head = torch.nn.Linear(4, 3)
 
     model = Tiny()
-    head, encoder = head_and_encoder(model)
-    assert len(head) == 2 and len(encoder) == 2
+    train_ctc.freeze_encoder(model, True)
+    frozen = {n: p.requires_grad for n, p in model.named_parameters()}
+    assert frozen["lm_head.weight"] and frozen["early_head.weight"]
+    assert not frozen["encoder.weight"] and not frozen["encoder.bias"]
 
-    opt = build_optimizer(model, lr=5e-5, adam8bit=False, encoder_lr=1e-5)
-    assert [g["lr"] for g in opt.param_groups] == [5e-5, 1e-5]
-
-    # The warmup lambda multiplies each group's own initial_lr, so the 5x
-    # gap survives the ramp instead of collapsing to one rate.
-    schedule = get_linear_schedule_with_warmup(opt, 10, 100)
-    for _ in range(5):
-        schedule.step()
-    ramped = [g["lr"] for g in opt.param_groups]
-    assert ramped[0] == pytest.approx(5e-5 * 0.5)
-    assert ramped[1] == pytest.approx(1e-5 * 0.5)
+    moved = train_ctc.freeze_encoder(model, False)
+    assert moved == 2                       # only the two encoder tensors
+    assert all(p.requires_grad for p in model.parameters())
 
 
-def test_one_rate_unless_asked():
-    """Without --encoder-lr nothing changes: a single group, as before."""
-    import torch
-    build_optimizer = train_ctc.build_optimizer
-
-    model = torch.nn.Linear(4, 4)
-    for encoder_lr in (None, 5e-5):
-        opt = build_optimizer(model, lr=5e-5, adam8bit=False,
-                              encoder_lr=encoder_lr)
-        assert len(opt.param_groups) == 1
-
-
-def test_the_encoder_ramp_catches_up_with_the_head():
-    """A longer encoder warmup closes the gap instead of holding it: the two
-    groups are far apart early, equal at the peak, and decay together."""
+def test_one_rate_for_everything():
+    """The discriminative split is gone: linear probing then fine-tuning is
+    two phases at one rate each, and the schedule is where that lives."""
     import torch
 
-    class Tiny(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.encoder = torch.nn.Linear(4, 4)
-            self.lm_head = torch.nn.Linear(4, 3)
+    opt = train_ctc.build_optimizer(torch.nn.Linear(4, 4), lr=5e-5,
+                                    adam8bit=False)
+    assert len(opt.param_groups) == 1
 
-    opt = train_ctc.build_optimizer(Tiny(), lr=5e-5, adam8bit=False,
-                                    split=True)
-    assert len(opt.param_groups) == 2
-    schedule = train_ctc.build_schedule(opt, warmup=100, steps=1000,
-                                        encoder_warmup=400)
 
-    seen = []
-    for _ in range(1000):
-        seen.append([g["lr"] for g in opt.param_groups])
+def _rates(schedule, opt, steps):
+    out = []
+    for _ in range(steps):
+        out.append(opt.param_groups[0]["lr"])
         schedule.step()
+    return out
 
-    # Early, while the head's first gradients are nearly random, the encoder
-    # is held to a quarter of the head's rate.
-    assert seen[100][0] == pytest.approx(5e-5)
-    assert seen[100][1] == pytest.approx(5e-5 * 0.25)
-    # They meet, and from there they are the same rate for the rest of the
-    # run -- the encoder never overtakes the head, which an unbounded ramp
-    # would let it do once the head starts decaying.
-    met = next(i for i, (h, e) in enumerate(seen) if i and h == e)
-    assert 0 < met < 400
-    for head, enc in seen[met:]:
-        assert head == pytest.approx(enc)
-    assert max(e for _h, e in seen) <= max(h for h, _e in seen)
-    # Both decay to zero by the end rather than stopping partway.
-    assert seen[999][0] == pytest.approx(5e-5 * 1 / 900, abs=1e-8)
+
+def test_the_probe_runs_hot_and_the_finetune_runs_cold():
+    """5e-5 on the head while the encoder is frozen, 8e-6 on everything
+    afterwards -- and a short ramp at the handover, because a frozen
+    parameter holds no Adam moments and its first step would otherwise land
+    at nearly the full rate whatever the gradient is."""
+    import torch
+
+    opt = train_ctc.build_optimizer(torch.nn.Linear(4, 4), lr=5e-5,
+                                    adam8bit=False)
+    schedule = train_ctc.build_schedule(
+        opt, warmup=500, steps=9000, probe_steps=1500,
+        finetune_scale=8e-6 / 5e-5, release_warmup=200)
+    lr = _rates(schedule, opt, 9000)
+
+    assert lr[0] == pytest.approx(0.0)
+    assert lr[500] == pytest.approx(5e-5)          # probe at full rate
+    assert lr[1000] == pytest.approx(5e-5)         # and held there
+    assert lr[1500] == pytest.approx(0.0, abs=1e-9)   # release, ramping
+    assert lr[1700] == pytest.approx(8e-6)         # ramp done
+    assert lr[2500] == pytest.approx(8e-6)         # holding
+    # ...then decaying, to a floor rather than to nothing.
+    assert lr[-1] < 8e-6
+    assert lr[-1] == pytest.approx(8e-6 * 0.05, rel=0.2)
+    assert min(lr[1700:]) > 0
+
+
+def test_without_freezing_it_is_a_plain_warmup_and_decay():
+    import torch
+
+    opt = train_ctc.build_optimizer(torch.nn.Linear(4, 4), lr=1e-4,
+                                    adam8bit=False)
+    schedule = train_ctc.build_schedule(opt, warmup=100, steps=1000)
+    lr = _rates(schedule, opt, 1000)
+    assert lr[0] == pytest.approx(0.0)
+    assert lr[100] == pytest.approx(1e-4)
+    assert lr[-1] < 1e-4
 
 
 def test_copies_of_a_cut_clip_cut_at_different_words():
@@ -907,3 +908,91 @@ def test_last_is_overwritten_not_accumulated(tmp_path):
 
     assert [p.name for p in tmp_path.iterdir() if p.is_dir()] == ["last"]
     assert json.loads((tmp_path / "last" / "metrics.json").read_text())["step"] == 1500
+
+
+class _Lengths:
+    """Stands in for the model, which is only asked how long its output is."""
+
+    def __init__(self, divisor=1):
+        self.divisor = divisor
+
+    def _get_feat_extract_output_lengths(self, lengths):
+        return lengths // self.divisor
+
+
+def test_the_per_clip_losses_average_to_the_one_the_model_computes():
+    """The whole masking scheme rests on this: with nothing dropped, the
+    mean of the per-clip losses is exactly the reduction the model applies,
+    so a batch with no suspects trains as it did before."""
+    import torch
+    import torch.nn.functional as F
+
+    torch.manual_seed(0)
+    logits = torch.randn(4, 30, 7)
+    labels = torch.full((4, 6), -100, dtype=torch.long)
+    for i, n in enumerate((6, 5, 4, 3)):
+        labels[i, :n] = torch.randint(1, 7, (n,))
+    mask = torch.ones(4, 30, dtype=torch.long)
+
+    mine = train_ctc.ctc_per_clip(_Lengths(), logits, labels, mask)
+
+    log_probs = F.log_softmax(logits, dim=-1, dtype=torch.float32).transpose(0, 1)
+    keep = labels >= 0
+    theirs = F.ctc_loss(log_probs, labels.masked_select(keep),
+                        torch.full((4,), 30), keep.sum(-1),
+                        blank=0, reduction="mean", zero_infinity=True)
+    assert float(mine.mean()) == pytest.approx(float(theirs), rel=1e-5)
+
+
+def test_dropping_a_clip_removes_only_its_gradient():
+    """A suspect arrives in a batch with seven clips that should train."""
+    import torch
+
+    torch.manual_seed(0)
+    logits = torch.randn(3, 30, 7, requires_grad=True)
+    labels = torch.full((3, 4), -100, dtype=torch.long)
+    labels[:, :4] = torch.randint(1, 7, (3, 4))
+    mask = torch.ones(3, 30, dtype=torch.long)
+
+    per = train_ctc.ctc_per_clip(_Lengths(), logits, labels, mask)
+    keep = torch.tensor([True, False, True])
+    per[keep].mean().backward()
+
+    grad = logits.grad.abs().sum(dim=(1, 2))
+    assert float(grad[1]) == 0.0           # the dropped clip contributed none
+    assert float(grad[0]) > 0 and float(grad[2]) > 0
+
+
+def test_heard_length_counts_a_greedy_decode():
+    """Collapse the repeats, drop the blanks, count what is left -- the
+    length of the transcript without building it."""
+    import torch
+
+    # blank=0. Rows: "a a blank a" -> 2,  all blank -> 0,  "b b b" -> 1
+    ids = torch.tensor([[1, 1, 0, 1], [0, 0, 0, 0], [2, 2, 2, 0]])
+    logits = torch.nn.functional.one_hot(ids, num_classes=4).float() * 10
+    lengths = torch.tensor([4, 4, 4])
+    assert train_ctc.heard_lengths(logits, lengths).tolist() == [2, 0, 1]
+
+
+def test_padding_frames_do_not_count_as_things_heard():
+    """They decode to something, and whatever it is was not recited."""
+    import torch
+
+    ids = torch.tensor([[1, 2, 3, 4]])
+    logits = torch.nn.functional.one_hot(ids, num_classes=5).float() * 10
+    assert train_ctc.heard_lengths(logits, torch.tensor([4])).tolist() == [4]
+    assert train_ctc.heard_lengths(logits, torch.tensor([2])).tolist() == [2]
+
+
+def test_an_early_model_cannot_trip_the_detector():
+    """The reason no warm-up gate is needed. A weak CTC emits blanks, so it
+    hears *less* than the label, never more -- the check fails silent rather
+    than wrong, which is the direction that matters."""
+    import torch
+
+    blanks = torch.zeros(2, 50, dtype=torch.long)
+    logits = torch.nn.functional.one_hot(blanks, num_classes=6).float() * 10
+    heard = train_ctc.heard_lengths(logits, torch.tensor([50, 50]))
+    label_len = torch.tensor([20, 30])
+    assert ((heard - label_len) < 0).all()

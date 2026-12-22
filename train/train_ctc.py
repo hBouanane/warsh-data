@@ -1027,8 +1027,33 @@ def head_and_encoder(model):
     return head, encoder
 
 
-def build_optimizer(model, lr: float, adam8bit: bool,
-                    encoder_lr: float = None, split: bool = False):
+def freeze_encoder(model, frozen: bool) -> int:
+    """Hold everything but the output layers still, or let it move again.
+
+    A reinitialised head begins as noise, and its opening gradients are
+    nearly random. Applied to a trained encoder at a rate that suits the
+    head, they warp the features the encoder already has -- the failure
+    Kumar et al. name, where fine-tuning beats linear probing in
+    distribution and loses to it badly outside one. Our validation is two
+    reciters the model never hears in training, so it is the out-of-
+    distribution case exactly.
+
+    So the encoder is held still until the head is worth fine-tuning
+    against, which is what fairseq's freeze_finetune_updates does too. The
+    parameters stay in the optimiser throughout: a parameter with no
+    gradient is skipped, so freezing costs nothing and releasing needs no
+    surgery on the optimiser's groups.
+    """
+    moved = 0
+    for name, param in model.named_parameters():
+        wanted = not frozen or name.startswith(HEAD_PREFIXES)
+        if param.requires_grad != wanted:
+            param.requires_grad = wanted
+            moved += 1
+    return moved
+
+
+def build_optimizer(model, lr: float, adam8bit: bool):
     """AdamW, in 8 bits where asked for and available.
 
     AdamW keeps two fp32 moments per parameter, so a 580M-parameter encoder
@@ -1037,83 +1062,75 @@ def build_optimizer(model, lr: float, adam8bit: bool,
     ~15 GB a Colab T4 actually offers. Quantising the moments to 8 bits takes
     that 4.6 GB to about 1.2 and changes the result very little.
 
-    With encoder_lr the trained weights move slower than the new head. On a
-    warm start the head begins as noise, so it needs a large step, while the
-    encoder already holds everything the previous run learned and a step that
-    suits the head unlearns it -- the head's opening gradients are nearly
-    random, and at one shared rate they are applied to the encoder at full
-    strength. Warmup does not fix this: it scales both groups together, so
-    the ratio between them is whatever it was. One rate for two groups that
-    start in such different places is the thing being corrected here.
+    One group, one rate. An earlier version gave the encoder its own slower
+    rate and closed the gap over a long ramp; that is not what the papers
+    do, and it did not work. Linear probing then fine-tuning is two phases
+    at one rate each -- the head alone while the encoder is frozen, then
+    everything together at a rate small enough not to spoil it -- and the
+    schedule, not the parameter groups, is where that lives.
     """
     import torch
 
-    if encoder_lr is None:
-        encoder_lr = lr
-    if encoder_lr == lr and not split:
-        groups = model.parameters()
-    else:
-        head, encoder = head_and_encoder(model)
-        groups = [{"params": head, "lr": lr},
-                  {"params": encoder, "lr": encoder_lr}]
-        gap = (f", {lr / encoder_lr:.0f}x apart" if encoder_lr != lr
-               else " (same rate, separate ramps)")
-        print(f"learning rate: {lr:g} on {len(head)} head tensor(s), "
-              f"{encoder_lr:g} on {len(encoder)} carried over{gap}",
-              flush=True)
-
+    groups = model.parameters()
     if adam8bit:
         try:
             import bitsandbytes as bnb
 
-            print("optimiser: 8-bit AdamW")
             return bnb.optim.AdamW8bit(groups, lr=lr, weight_decay=0.01)
         except ImportError:
-            print("bitsandbytes not installed; using fp32 AdamW "
-                  "(pip install bitsandbytes)", flush=True)
+            print("  (bitsandbytes not installed; using the 32-bit optimiser)")
     return torch.optim.AdamW(groups, lr=lr, weight_decay=0.01)
 
 
 def build_schedule(optimizer, warmup: int, steps: int,
-                   encoder_warmup: int = None):
-    """Linear warmup then linear decay, over a longer ramp for the weights
-    carried over where asked.
+                   probe_steps: int = 0, finetune_scale: float = 1.0,
+                   release_warmup: int = 200, hold: float = 0.4,
+                   final_scale: float = 0.05):
+    """Probe the head, then fine-tune everything slower.
 
-    A fresh head and a trained encoder want very different rates for the
-    opening few hundred steps, and the same rate thereafter: the gap exists
-    because the head's first gradients are nearly random, and that reason
-    expires once the head is sane. Holding the gap for the whole run would
-    instead leave the encoder trained at a fraction of the rate throughout,
-    which is not what it is for. A longer ramp on the encoder closes it --
-    the two groups meet at the peak and decay together from there.
+    Two phases, because they are two different jobs. While the encoder is
+    frozen only the head trains, and a fresh head wants a large rate; once
+    the encoder is released, every weight moves together at a rate small
+    enough to leave the pretrained features intact. ``finetune_scale`` is
+    the second rate as a fraction of the first.
+
+    The release has its own short warmup. A frozen parameter accumulates no
+    Adam moments, so the first step after unfreezing divides by a zero
+    second moment and lands at nearly the full rate whatever the gradient
+    is -- a jolt into exactly the features the probe phase existed to
+    protect.
+
+    After that it holds before decaying, which is what fairseq's tri_stage
+    does and ours did not: warmup straight into decay spends most of a run
+    at a rate chosen for its end. The floor is ``final_scale`` of the peak
+    rather than zero, for the same reason.
     """
     import torch
 
-    def ramp(length: int):
-        def scale(step: int) -> float:
-            if length and step < length:
-                return step / max(1, length)
-            return max(0.0, (steps - step) / max(1, steps - length))
-        return scale
+    # With no probe phase there is no handover to ease, so the ordinary
+    # warmup is the only ramp there is. Leaving release_warmup in charge
+    # here made --warmup silently do nothing.
+    if not probe_steps:
+        release_warmup = warmup
 
-    if encoder_warmup is None or len(optimizer.param_groups) < 2:
-        return torch.optim.lr_scheduler.LambdaLR(optimizer, ramp(warmup))
+    def scale(step: int) -> float:
+        if step < probe_steps:
+            # The head alone, warming up and then held.
+            return min(1.0, step / max(1, warmup))
 
-    head = ramp(warmup)
-    slow = ramp(encoder_warmup)
+        after = step - probe_steps
+        left = max(1, steps - probe_steps)
+        if after < release_warmup:
+            return finetune_scale * (after / max(1, release_warmup))
 
-    def encoder(step: int) -> float:
-        # The lower of its own ramp and the head's curve. Taking the ramp
-        # alone would let the two cross: the head begins decaying at the end
-        # of its short warmup while the encoder is still climbing, so the
-        # encoder would peak above it and stay above for the rest of the run
-        # -- the carried-over weights trained harder than the new head, which
-        # is the opposite of the point. Bounded by the head's curve it rises
-        # until it meets it and follows it from there.
-        return min(slow(step), head(step))
+        held = release_warmup + hold * left
+        if after < held:
+            return finetune_scale
+        decaying = (after - held) / max(1.0, left - held)
+        return finetune_scale * max(final_scale,
+                                    1.0 - (1.0 - final_scale) * decaying)
 
-    # head first, encoder second -- the order build_optimizer builds them in.
-    return torch.optim.lr_scheduler.LambdaLR(optimizer, [head, encoder])
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, scale)
 
 
 def build_model(vocab: Vocab, model_id: str, early_head_layer: int,
@@ -1369,7 +1386,17 @@ def _forget_capture(model) -> None:
         captured.clear()
 
 
-def evaluate(model, loader, vocab, device, limit: int = 0) -> Dict[str, float]:
+def evaluate(model, loader, vocab, device, limit: int = 0,
+             also: int = 0) -> Dict[str, float]:
+    """PER over the loader, and optionally over its first ``also`` clips.
+
+    Both from one pass. The periodic evaluation scores a fixed slice and the
+    end of an epoch scores everything, and the two are not the same
+    quantity -- different clips, different mean. Ranking an epoch's
+    checkpoint by the whole set against a list built from the slice compares
+    numbers that were never comparable, so the slice is carried alongside
+    and the choosing is done on it.
+    """
     import torch
 
     model.eval()
@@ -1390,7 +1417,12 @@ def evaluate(model, loader, vocab, device, limit: int = 0) -> Dict[str, float]:
                 break
     _forget_capture(model)
     model.train()
-    return {"per": float(np.mean(scores)) if scores else 1.0, "clips": seen}
+    out = {"per": float(np.mean(scores)) if scores else 1.0, "clips": seen}
+    if also:
+        head = scores[:also]
+        out["per_slice"] = float(np.mean(head)) if head else 1.0
+        out["clips_slice"] = len(head)
+    return out
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1421,15 +1453,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         help="copies of each cut clip per epoch, each pinned "
                              "to a different stored word end. Default 1, one "
                              "cut point a clip an epoch")
-    parser.add_argument("--encoder-warmup", type=int, default=None,
-                        help="warmup length for the weights carried over from "
-                             "--model, when it should ramp for longer than "
-                             "--warmup and meet --lr afterwards")
-    parser.add_argument("--encoder-lr", type=float, default=None,
-                        help="learning rate for the weights carried over from "
-                             "--model, when it should be lower than --lr "
-                             "(which then applies to the new head alone). "
-                             "Default: one rate for everything")
+    parser.add_argument("--freeze-encoder-steps", type=int, default=0,
+                        help="hold everything but the output layers still for "
+                             "this many steps, so the reinitialised head is "
+                             "fitted before the pretrained features are "
+                             "allowed to move. 0 trains everything from the "
+                             "first step")
+    parser.add_argument("--finetune-lr", type=float, default=None,
+                        help="the rate for every weight once the encoder is "
+                             "released. Lower than --lr, which applies to the "
+                             "head alone while it is frozen. Default: --lr")
+    parser.add_argument("--detect-from", type=int, default=0,
+                        help="step at which to start comparing what the model "
+                             "hears against the label's length. 0 is off. "
+                             "Early on a CTC emits almost nothing, so it "
+                             "cannot hear more than the label holds and the "
+                             "check is silent rather than wrong -- but there "
+                             "is no sense paying for it")
+    parser.add_argument("--detect-extra", type=int, default=4,
+                        help="tokens heard beyond the label before a clip is "
+                             "written to the suspect list")
+    parser.add_argument("--detect-mask-extra", type=int, default=8,
+                        help="tokens heard beyond the label before the clip "
+                             "is also dropped from the loss. Wider than "
+                             "--detect-extra: recording a clip wrongly costs "
+                             "a line in a file, dropping one costs the data")
+    parser.add_argument("--suspects", metavar="PATH",
+                        help="where to write the clips whose label looks "
+                             "shorter than their audio (default: alongside "
+                             "--out)")
+    parser.add_argument("--release-warmup", type=int, default=200,
+                        help="warmup after the encoder is released. A frozen "
+                             "parameter holds no Adam moments, so its first "
+                             "step lands at nearly the full rate whatever the "
+                             "gradient")
     parser.add_argument("--warmup", type=int, default=500)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--max-seconds", type=float, default=30.0,
@@ -1607,11 +1664,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
               f"({how})", flush=True)
 
     steps = max(1, len(train_loader) // args.accum) * args.epochs
-    optimizer = build_optimizer(model, args.lr, args.adam8bit,
-                                args.encoder_lr,
-                                split=args.encoder_warmup is not None)
+    optimizer = build_optimizer(model, args.lr, args.adam8bit)
+    finetune_lr = args.finetune_lr if args.finetune_lr else args.lr
     schedule = build_schedule(optimizer, args.warmup, steps,
-                              args.encoder_warmup)
+                              probe_steps=args.freeze_encoder_steps,
+                              finetune_scale=finetune_lr / args.lr,
+                              release_warmup=args.release_warmup)
+    if args.freeze_encoder_steps:
+        freeze_encoder(model, True)
+        head = [n for n, _ in model.named_parameters()
+                if n.startswith(HEAD_PREFIXES)]
+        print(f"encoder frozen for {args.freeze_encoder_steps} step(s): "
+              f"{len(head)} head tensor(s) at {args.lr:g}, then everything "
+              f"at {finetune_lr:g}", flush=True)
+    else:
+        print(f"learning rate: {args.lr:g} on every weight", flush=True)
     tracker = Tracker(
         project=args.wandb, name=args.run_name,
         config={k: v for k, v in vars(args).items() if k != "wandb"},
@@ -1664,19 +1731,70 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     #: backward. Only the last two lose data.
     split_batches = skipped_clips = lost_windows = 0
     warned = []
+    #: Clips the model heard more of than their label holds. Appended as the
+    #: run goes and flushed at every evaluation, because the whole point is
+    #: to still have the list if the machine disappears.
+    suspects: List[dict] = []
+    suspect_path = Path(args.suspects) if args.suspects else out_dir / "suspects.jsonl"
+
+    def flush_suspects() -> int:
+        if not suspects:
+            return 0
+        suspect_path.parent.mkdir(parents=True, exist_ok=True)
+        with suspect_path.open("a", encoding="utf-8", newline="\n") as handle:
+            for row in suspects:
+                handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+        written = len(suspects)
+        suspects.clear()
+        return written
+
     clip_weight = 1.0 / (args.batch_size * args.accum)
 
     def compute_loss(part):
+        ids = part.get("_ids")
+        inputs = {k: v for k, v in part.items() if not k.startswith("_")}
         with torch.amp.autocast("cuda", dtype=amp_dtype,
                                 enabled=amp_dtype is not None):
-            output = model(**part)
-            loss = output.loss
+            # Labels are kept out of the model call and the loss computed
+            # here instead, so it arrives one value per clip. Averaged over
+            # every clip it is the same number the model would have
+            # returned.
+            labels = inputs.pop("labels")
+            output = model(**inputs)
+            mask = inputs.get("attention_mask")
+            per_clip = ctc_per_clip(model, output.logits, labels, mask)
+
+            keep = None
+            if args.detect_from and step >= args.detect_from:
+                frames = _frame_lengths(model, output.logits, mask)
+                heard = heard_lengths(output.logits, frames)
+                over = (heard - (labels >= 0).sum(-1)).tolist()
+                for n, extra in enumerate(over):
+                    if extra >= args.detect_extra and ids:
+                        suspects.append({
+                            "id": ids[n], "step": step, "over": int(extra)})
+                drop = torch.tensor(
+                    [e >= args.detect_mask_extra for e in over],
+                    device=per_clip.device)
+                # Never mask a whole batch: a window with nothing in it
+                # steps on no gradient, and a batch where every clip looks
+                # wrong is more likely the model than the data.
+                if bool(drop.any()) and not bool(drop.all()):
+                    keep = ~drop
+
+            chosen = per_clip[keep] if keep is not None else per_clip
+            loss = chosen.mean()
+
             if args.early_head_layer and getattr(model, "_captured", None):
                 hidden = model._captured.pop("hidden", None)
                 if hidden is not None:
                     early = model.early_head(hidden)
-                    loss = loss + args.early_head_weight * _ctc_loss(
-                        early, part["labels"], part.get("attention_mask"))
+                    early_clip = ctc_per_clip(
+                        model, early, labels, mask,
+                        input_lengths=_ratio_lengths(early, mask))
+                    early_loss = (early_clip[keep] if keep is not None
+                                  else early_clip).mean()
+                    loss = loss + args.early_head_weight * early_loss
         return loss
 
     def backward(scaled):
@@ -1705,8 +1823,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for i, batch in enumerate(train_loader):
             if batch is None:
                 continue
-            features, _references, _ids = batch
+            features, _references, clip_ids = batch
             features = {k: v.to(device) for k, v in features.items()}
+            # Carried in the batch so a clip can still be named after
+            # fit_batch halves it; split_rows slices a list the same way it
+            # slices a tensor. The underscore keeps it out of the model call.
+            features["_ids"] = list(clip_ids)
 
             outcome = fit_batch(
                 features, compute_loss, backward,
@@ -1760,6 +1882,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 schedule.step()
                 step += 1
 
+                # Released on the step boundary, not inside the window, so
+                # no accumulation window is half frozen and half not.
+                if (args.freeze_encoder_steps
+                        and step == args.freeze_encoder_steps):
+                    moved = freeze_encoder(model, False)
+                    print(f"  step {step}: encoder released, {moved} tensor(s) "
+                          f"now training at {finetune_lr:g}", flush=True)
+
                 if step % args.log_every == 0:
                     elapsed = time.time() - started
                     recent = running[-200:]
@@ -1788,6 +1918,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                              optimizer, schedule, scaler,
                                              epoch, batch=i + 1,
                                              extra={"batching": batching}, extractor=processor, base_model=args.model)
+                    kept = flush_suspects()
+                    if kept:
+                        print(f"  {kept} clip(s) heard longer than their "
+                              f"label; appended to {suspect_path.name}",
+                              flush=True)
                     checkpoints.save_last(model, vocab, step, scores["per"],
                                           optimizer, schedule, scaler,
                                           epoch, batch=i + 1,
@@ -1815,16 +1950,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         except Exception as exc:
                             print(f"  (push failed: {exc})", flush=True)
 
-        scores = evaluate(model, val_loader, vocab, device)
+        scores = evaluate(model, val_loader, vocab, device,
+                          also=args.eval_clips)
         # Epoch finished, so the next one starts from its own beginning.
-        saved = checkpoints.save(model, vocab, step, scores["per"],
+        # Ranked on the slice, which is what every other checkpoint in the
+        # list was ranked on. The number over the whole set is the one worth
+        # reading, and it is reported rather than compared.
+        ranked_on = scores.get("per_slice", scores["per"])
+        saved = checkpoints.save(model, vocab, step, ranked_on,
                                  optimizer, schedule, scaler, epoch + 1,
                                  batch=0, extra={"batching": batching}, extractor=processor, base_model=args.model)
         checkpoints.save_last(model, vocab, step, scores["per"],
                               optimizer, schedule, scaler, epoch + 1, batch=0,
                               extra={"batching": batching},
                               extractor=processor, base_model=args.model)
-        print(f"epoch {epoch} done: val PER {scores['per']:.4f}"
+        print(f"epoch {epoch} done: val PER {scores['per']:.4f} on all "
+              f"{scores['clips']} clips, {ranked_on:.4f} on the "
+              f"{scores.get('clips_slice', 0)} it is ranked by"
               + (f"  saved {saved.name}" if saved else "")
               + "  last written", flush=True)
         tracker.log({"val/per_full": scores["per"], "val/epoch": epoch},
@@ -1966,6 +2108,82 @@ def _resume(model, optimizer, schedule, scaler, path: Path, device,
               flush=True)
         batch = 0
     return (state.get("step", 0), state.get("epoch", 0), batch)
+
+
+def _frame_lengths(model, logits, attention_mask):
+    """How many of each row's frames are audio rather than padding."""
+    import torch
+
+    frames = logits.shape[1]
+    if attention_mask is None:
+        return torch.full((logits.shape[0],), frames, dtype=torch.long,
+                          device=logits.device)
+    lengths = model._get_feat_extract_output_lengths(attention_mask.sum(-1))
+    return lengths.to(torch.long).clamp(min=1, max=frames)
+
+
+def _ratio_lengths(logits, attention_mask):
+    """Frame lengths for a head that reads an encoder layer directly.
+
+    The early head sits below the adapter, so the model's own length
+    function -- which accounts for the adapter's downsampling -- is the
+    wrong answer for it. Scaling by the mask's filled share is the right
+    one at whatever rate this layer runs.
+    """
+    import torch
+
+    frames = logits.shape[1]
+    if attention_mask is None:
+        return torch.full((logits.shape[0],), frames, dtype=torch.long,
+                          device=logits.device)
+    ratio = attention_mask.sum(-1).float() / attention_mask.shape[-1]
+    return (ratio * frames).long().clamp(min=1, max=frames)
+
+
+def ctc_per_clip(model, logits, labels, attention_mask=None,
+                 input_lengths=None):
+    """One CTC loss per clip, divided by its label length.
+
+    This is the quantity the "mean" reduction averages -- PyTorch divides
+    each clip by its target length before taking the batch mean -- so the
+    mean of what comes back here is the loss the model computes internally,
+    and a batch with nothing masked trains exactly as it did before.
+
+    Per clip rather than reduced because a clip whose label does not cover
+    its audio should contribute no gradient, and it arrives in a batch with
+    seven others that should.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    log_probs = F.log_softmax(logits, dim=-1, dtype=torch.float32).transpose(0, 1)
+    if input_lengths is None:
+        input_lengths = _frame_lengths(model, logits, attention_mask)
+    mask = labels >= 0
+    target_lengths = mask.sum(-1)
+    targets = labels.masked_select(mask)
+    with torch.backends.cudnn.flags(enabled=False):
+        raw = F.ctc_loss(log_probs, targets, input_lengths.cpu(),
+                         target_lengths.cpu(), blank=0, reduction="none",
+                         zero_infinity=True)
+    return raw / target_lengths.clamp(min=1).to(raw.dtype)
+
+
+def heard_lengths(logits, input_lengths):
+    """Tokens a greedy CTC decode would emit for each clip.
+
+    Collapse the repeats, drop the blanks, count what is left -- the length
+    of the transcript without building it. Padding frames are excluded: they
+    decode to something, and whatever it is was not recited.
+    """
+    import torch
+
+    ids = logits.argmax(-1)
+    changed = torch.ones_like(ids, dtype=torch.bool)
+    changed[:, 1:] = ids[:, 1:] != ids[:, :-1]
+    live = (torch.arange(ids.shape[1], device=ids.device)[None, :]
+            < input_lengths[:, None])
+    return (changed & (ids != 0) & live).sum(-1)
 
 
 def _ctc_loss(logits, labels, attention_mask=None):
