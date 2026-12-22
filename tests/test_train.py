@@ -985,14 +985,35 @@ def test_padding_frames_do_not_count_as_things_heard():
     assert train_ctc.heard_lengths(logits, torch.tensor([2])).tolist() == [2]
 
 
-def test_an_early_model_cannot_trip_the_detector():
-    """The reason no warm-up gate is needed. A weak CTC emits blanks, so it
-    hears *less* than the label, never more -- the check fails silent rather
-    than wrong, which is the direction that matters."""
+def test_a_settled_model_emitting_blanks_cannot_trip_the_detector():
+    """Once a CTC has collapsed to blanks it hears *less* than the label,
+    never more, so the check is silent rather than wrong."""
     import torch
 
     blanks = torch.zeros(2, 50, dtype=torch.long)
     logits = torch.nn.functional.one_hot(blanks, num_classes=6).float() * 10
     heard = train_ctc.heard_lengths(logits, torch.tensor([50, 50]))
-    label_len = torch.tensor([20, 30])
-    assert ((heard - label_len) < 0).all()
+    assert ((heard - torch.tensor([20, 30])) < 0).all()
+
+
+def test_a_freshly_reinitialised_head_trips_it_on_everything():
+    """Which is why --detect-from exists, and why it has to clear the
+    collapse.
+
+    Measured on the VM: with the check on from step 2, a warm start whose
+    lm_head is still noise reported clips heard 119, 123, 144 and 162
+    tokens beyond their label at step 10. A random head's argmax changes
+    almost every frame, so the collapsed count approaches the frame count
+    -- the opposite of the blank-emitting model above. Left unguarded the
+    mask would have dropped most of the opening batches.
+    """
+    import torch
+
+    torch.manual_seed(0)
+    # A head with no structure yet: near-uniform logits over the vocabulary.
+    logits = torch.randn(2, 200, 73) * 0.01
+    heard = train_ctc.heard_lengths(logits, torch.tensor([200, 200]))
+    label_len = torch.tensor([30, 30])
+    assert (heard - label_len > 8).all(), (
+        "a random head should look like it hears far more than the label; "
+        "if this stops being true, --detect-from may no longer be needed")
