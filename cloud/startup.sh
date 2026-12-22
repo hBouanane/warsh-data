@@ -36,6 +36,20 @@ WANDB_KEY="$(meta wandb-key)"
 DATASET_REPO="$(meta dataset-repo)"
 MODEL_REPO="$(meta model-repo)"
 TRAIN_ARGS="$(meta train-args)"
+# What to do once the machine is ready: "teacher" (the default) trains the
+# large model, "student" the phone's, and "idle" nothing at all.
+JOB="$(meta job)"
+: "${JOB:=teacher}"
+if [ "$JOB" = student ]; then
+  # The machine is paid for by the minute and nothing here needs watching:
+  # checkpoints are on the Hub and on the disk, which stopping keeps. So it
+  # goes off when the job ends however it ends, setup included, after long
+  # enough to log in and stop that (`sudo shutdown -c`).
+  trap 'echo "=== student job ended ($?) $(date -Is); off in 15 min ==="; shutdown -h +15' EXIT
+  # And if it hangs instead of ending.
+  MAX_HOURS="$(meta max-hours)"
+  shutdown -h "+$(( ${MAX_HOURS:-24} * 60 ))"
+fi
 : "${DATASET_REPO:=Haitam03/warsh-phonemes-v3}"
 : "${MODEL_REPO:=Haitam03/warsh-ctc-v1}"
 
@@ -212,6 +226,29 @@ if [ "$have_flac" -lt "$want_flac" ]; then
       -f flac "$out.part" && mv "$out.part" "$out"
   done
   echo "converted $(find "$WORK/flac" -name '*.flac' | wc -l) recordings"
+fi
+
+if [ "$JOB" = idle ]; then
+  echo "=== ready, and told to do nothing $(date -Is) ==="
+  exit 0
+fi
+
+if [ "$JOB" = student ]; then
+  STUDENT="$WORK/student"
+  STUDENT_REPO="$(meta student-repo)"
+  python train/prepare_student.py --data "$WORK/dataset" --out "$STUDENT/data"
+  # Once per machine. It carries on from where it was if it is interrupted.
+  python -u train/teach.py --data "$STUDENT/data" --out "$STUDENT/teacher" \
+    --teacher Haitam03/warsh-ctc-v2 --revision 98bcfa3c96 --subfolder last \
+    --sources "$WORK/flac" --spans "$WORK/dataset/spans.jsonl" \
+    $(meta teach-args)
+  # shellcheck disable=SC2046
+  python -u train/train_student.py --data "$STUDENT/data" \
+    --teacher "$STUDENT/teacher" --sources "$WORK/flac" \
+    --spans "$WORK/dataset/spans.jsonl" --out "$STUDENT/run" --resume \
+    --push "${STUDENT_REPO:-Haitam03/warsh-student-v1}" \
+    --wandb warsh-student $(meta student-args)
+  exit 0
 fi
 
 # Clips that stop mid-phrase, built once. Choosing where to cut each one

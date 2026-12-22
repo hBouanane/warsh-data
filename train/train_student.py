@@ -1,0 +1,540 @@
+"""Train the phone's model on the labels, the teacher, and exchanged sounds.
+
+    python train/train_student.py --data out/student --teacher out/teacher \
+        --sources flac --out out/student-run --push Haitam03/warsh-student-v1
+
+Every clip is learned from its label by CTC. Where the clip is as it was
+recited, the teacher's guesses are learned too. Where a sound has been
+exchanged (swaps.py) they are not: the teacher heard the original, and would
+in any case write the word it expected.
+
+Two scores are kept. PER on clean recitation says whether it hears; the share
+of exchanged sounds it writes as they now are says whether it *listens*. The
+second is the one the large model is poor at and the reason for all this.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import json
+import math
+import random
+import sys
+import time
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+import swaps  # noqa: E402
+from teach import Heard  # noqa: E402
+from tracking import Tracker  # noqa: E402
+from train_ctc import (MAX_GAP, Clip, ClipStore, LengthBucketSampler,  # noqa: E402
+                       Vocab, read_examples, worker_init)
+from verdict_distance import edits  # noqa: E402
+
+RATE, FRAME = 16000, 640
+
+
+def read_spans(path) -> Dict[str, tuple]:
+    if not path or not Path(path).exists():
+        return {}
+    with Path(path).open(encoding="utf-8") as fh:
+        return {r["segment_id"]: (r["start_ms"], r["end_ms"])
+                for r in map(json.loads, fh)}
+
+
+class Lessons:
+    """Clips with their labels, the teacher's guesses and exchanged sounds."""
+
+    def __init__(self, clips: Sequence[Clip], store: ClipStore, vocab: Vocab,
+                 heard: Heard, donors_from: Sequence[Clip] = (),
+                 swap: float = 0.0, augment: bool = True, seed: int = 0,
+                 always: bool = False) -> None:
+        self.clips, self.store = list(clips), store
+        self.vocab, self.heard = vocab, heard
+        self.swap, self.augment, self.seed = swap, augment, seed
+        self.always = always              # the same exchange every time
+        self.epoch = 0
+        self.lenders = [c for c in donors_from if c.example_id in heard]
+        self.donors = (swaps.Donors([(c.reciter_slug, c.phonemes.split())
+                                     for c in self.lenders])
+                       if swap else None)
+
+    def __len__(self) -> int:
+        return len(self.clips)
+
+    def starts(self, clip: Clip) -> Optional[List[float]]:
+        """Seconds into the clip that each of its parts begins."""
+        if len(clip.segment_ids) == 1:
+            return [0.0]
+        spans = self.store.spans
+        if any(s not in spans for s in clip.segment_ids):
+            return None
+        first = spans[clip.segment_ids[0]][0]
+        return [(spans[s][0] - first) / 1000 for s in clip.segment_ids]
+
+    def _length(self, part: str, whole: float, alone: bool) -> float:
+        if alone:
+            return whole
+        a, b = self.store.spans[part]
+        return (b - a) / 1000
+
+    def times(self, clip: Clip, seconds: float) -> Optional[List[float]]:
+        """When each token of the label is said."""
+        starts, out = self.starts(clip), []
+        if starts is None or any(s not in self.heard for s in clip.segment_ids):
+            return None
+        alone = len(starts) == 1
+        for part, at in zip(clip.segment_ids, starts):
+            size = self._length(part, seconds, alone)
+            out.extend(at + float(t) * size for t in self.heard.times(part))
+        return out if len(out) == len(clip.phonemes.split()) else None
+
+    def teacher(self, clip: Clip, seconds: float, lead: float, stretch: float,
+                frames: int) -> Optional[np.ndarray]:
+        """The teacher's guesses, laid on the student's frames.
+
+        The teacher answers twice as often. Of the frames that fall in one of
+        the student's, the one with the most to say is kept: a sound lasts a
+        single frame there, and an average would half bury it.
+        """
+        starts = self.starts(clip)
+        if starts is None or any(s not in self.heard for s in clip.segment_ids):
+            return None
+        out = np.zeros((frames, len(self.vocab.tokens) + 1), np.float32)
+        out[:, 0] = 1.0
+        said = np.zeros(frames, np.float32)
+        alone = len(starts) == 1
+        for part, at in zip(clip.segment_ids, starts):
+            ids, probs = self.heard.guesses(part)
+            size = self._length(part, seconds, alone)
+            when = lead + (at + (np.arange(len(ids)) + 0.5) / len(ids) * size
+                           ) * stretch
+            to = (when * RATE / FRAME).astype(int)
+            blank = np.where(ids == 0, probs, 0).sum(-1)
+            for f, (k, sound) in enumerate(zip(to, 1.0 - blank)):
+                if 0 <= k < frames and sound > said[k]:
+                    said[k] = sound
+                    out[k] = 0.0
+                    out[k, ids[f]] = probs[f]
+        return out / out.sum(-1, keepdims=True)
+
+    def _lend(self, n: int):
+        clip = self.lenders[n]
+        wave = self.store.waveform(clip)
+        if wave is None:
+            return None
+        times = self.times(clip, wave.size / RATE)
+        return None if times is None else (wave, times)
+
+    def __getitem__(self, n: int):
+        clip = self.clips[n]
+        rng = random.Random(f"{self.seed}/{0 if self.always else self.epoch}/{n}")
+        if len(clip.segment_ids) > 1 and self.store.from_source(clip) is None:
+            return None              # a join with no recording has no timings
+        wave = self.store.waveform(clip)
+        if wave is None or wave.size < RATE // 4:
+            return None
+        tokens, changed = clip.phonemes.split(), []
+        if self.donors and rng.random() < self.swap:
+            times = self.times(clip, wave.size / RATE)
+            changes = self.donors.choose(
+                clip.reciter_slug, tokens, rng, rng.randint(1, 3)
+                if not self.always else 1) if times else []
+            changes = [c for c in changes
+                       if self.lenders[c[2].clip].example_id != clip.example_id]
+            if changes:
+                was = tokens
+                wave, tokens, _ = swaps.apply(wave, tokens, times, changes,
+                                              self._lend)
+                changed = [i for i, (a, b) in enumerate(zip(was, tokens))
+                           if a != b]
+                original = [was[i] for i in changed]
+        if self.always and not changed:
+            return None
+        seconds, stretch = wave.size / RATE, 1.0
+        lead = 0.0
+        if self.augment:
+            wave, stretch, lead = self._spoil(wave, rng)
+        # Every label ends in a stop, and a stop is silence. A model that may
+        # not look ahead has to be given some to hear.
+        from warshdata.augment import SILENCE_FLOOR
+
+        noise = np.random.default_rng(rng.randrange(1 << 30))
+        tail = int(rng.uniform(0.5, 1.1) * RATE)
+        wave = np.concatenate([wave, noise.standard_normal(tail).astype(
+            np.float32) * SILENCE_FLOOR])
+        frames = int(math.ceil(wave.size / FRAME))
+        return {"wave": wave, "labels": self.vocab.encode(" ".join(tokens)),
+                "tokens": tokens, "id": clip.example_id,
+                "teacher": None if changed else self.teacher(
+                    clip, seconds, lead, stretch, frames),
+                "changed": ([(i, o, tokens[i]) for i, o in
+                             zip(changed, original)] if changed else [])}
+
+    def _spoil(self, wave, rng):
+        """The usual augmentation, keeping track of where things went."""
+        import dataclasses
+
+        from warshdata.augment import (AugmentConfig, augment, change_tempo,
+                                       _gentle)
+
+        config, stretch = AugmentConfig(), 1.0
+        if rng.random() < config.speed_prob:
+            before = wave.size
+            wave = change_tempo(wave, rng, None, config.target_rate,
+                                config.max_factor)
+            stretch = wave.size / before
+            if abs(stretch - 1) > 0.02:
+                config = _gentle(config)
+        lead = rng.uniform(*config.lead_seconds) if rng.random() < 0.5 else 0.0
+        quiet = np.random.default_rng(rng.randrange(1 << 30)).standard_normal(
+            int(lead * RATE)).astype(np.float32) * 1e-4
+        wave = np.concatenate([quiet, wave])
+        config = dataclasses.replace(config, speed_prob=0.0, silence_prob=0.0)
+        size = wave.size
+        wave = augment(wave, config, seed=rng.randrange(1 << 30))
+        # A codec may add or lose a few milliseconds at the ends.
+        wave = (wave[:size] if wave.size >= size
+                else np.pad(wave, (0, size - wave.size)))
+        return wave, stretch, lead
+
+
+def together(batch):
+    import torch
+
+    batch = [b for b in batch if b is not None]
+    if not batch:
+        return None
+    sizes = [b["wave"].size for b in batch]
+    width = math.ceil(max(sizes) / FRAME) * FRAME
+    waves = torch.zeros(len(batch), width)
+    labels = torch.zeros(len(batch), max(len(b["labels"]) for b in batch),
+                         dtype=torch.long)
+    target = torch.zeros(len(batch), width // FRAME, 1)
+    vocab = next((b["teacher"].shape[1] for b in batch
+                  if b["teacher"] is not None), 1)
+    target = torch.zeros(len(batch), width // FRAME, vocab)
+    target[..., 0] = 1.0
+    for i, b in enumerate(batch):
+        waves[i, :sizes[i]] = torch.from_numpy(b["wave"])
+        labels[i, :len(b["labels"])] = torch.tensor(b["labels"])
+        if b["teacher"] is not None:
+            target[i, :len(b["teacher"])] = torch.from_numpy(b["teacher"])
+    return {"waves": waves, "samples": torch.tensor(sizes), "labels": labels,
+            "sizes": torch.tensor([len(b["labels"]) for b in batch]),
+            "target": target,
+            "has": torch.tensor([b["teacher"] is not None for b in batch]),
+            "tokens": [b["tokens"] for b in batch],
+            "changed": [b["changed"] for b in batch]}
+
+
+# ------------------------------------------------------------------ scoring
+
+def heard_at(want: Sequence[str], got: Sequence[str], i: int) -> Optional[str]:
+    """What was written for the ``i``-th sound of ``want``."""
+    rows, cols = len(want), len(got)
+    cost = np.zeros((rows + 1, cols + 1), int)
+    cost[:, 0], cost[0] = np.arange(rows + 1), np.arange(cols + 1)
+    for a in range(1, rows + 1):
+        for b in range(1, cols + 1):
+            cost[a, b] = min(cost[a - 1, b] + 1, cost[a, b - 1] + 1,
+                             cost[a - 1, b - 1] + (want[a - 1] != got[b - 1]))
+    a, b = rows, cols
+    while a:
+        if b and cost[a, b] == cost[a - 1, b - 1] + (want[a - 1] != got[b - 1]):
+            a, b = a - 1, b - 1
+            if a == i:
+                return got[b]
+        elif cost[a, b] == cost[a - 1, b] + 1:
+            a -= 1
+            if a == i:
+                return None
+        else:
+            b -= 1
+    return None
+
+
+def write_down(logits, frames, vocab: Vocab) -> List[List[str]]:
+    out = []
+    for ids, n in zip(logits.argmax(-1).tolist(), frames.tolist()):
+        ids = ids[:n]
+        out.append([vocab.tokens[t - 1] for k, t in enumerate(ids)
+                    if t and (not k or t != ids[k - 1])])
+    return out
+
+
+def evaluate(model, loader, vocab, device, dtype=None) -> Dict[str, float]:
+    import torch
+
+    model.eval()
+    wrong = total = 0
+    fate: Dict[str, collections.Counter] = collections.defaultdict(
+        collections.Counter)
+    with torch.no_grad():
+        for batch in loader:
+            if batch is None:
+                continue
+            samples = batch["samples"].to(device)
+            with torch.autocast(device, dtype=dtype, enabled=dtype is not None):
+                logits = model(batch["waves"].to(device), samples)
+            said = write_down(logits.cpu(), model.frames(batch["samples"]),
+                              vocab)
+            for want, got, changed in zip(batch["tokens"], said,
+                                          batch["changed"]):
+                wrong += edits(want, got)
+                total += len(want)
+                for i, was, now in changed:
+                    h = heard_at(want, got, i)
+                    fate[f"{was}>{now}"]["now" if h == now else
+                                         "was" if h == was else "other"] += 1
+    model.train()
+    out = {"per": wrong / max(total, 1)}
+    if fate:
+        every = sum(fate.values(), collections.Counter())
+        n = sum(every.values())
+        out.update(listens=every["now"] / n, corrects=every["was"] / n)
+        for name in ("ð>d", "θ>t", "ɛ:>a:"):
+            if name in fate:
+                out[f"listens {name}"] = (fate[name]["now"]
+                                          / sum(fate[name].values()))
+    return out
+
+
+# ----------------------------------------------------------------- training
+
+def rate_at(step: int, steps: int, warmup: int) -> float:
+    if step < warmup:
+        return (step + 1) / warmup
+    done = min(1.0, (step - warmup) / max(1, steps - warmup))
+    return 0.02 + 0.98 * 0.5 * (1 + math.cos(math.pi * done))
+
+
+def save(folder: Path, model, vocab, step, scores, optimizer=None) -> None:
+    import torch
+
+    folder.mkdir(parents=True, exist_ok=True)
+    state = {"step": step, "scores": scores}
+    if optimizer is not None:
+        torch.save({**state, "optimizer": optimizer.state_dict()},
+                   folder / "trainer.tmp")
+        (folder / "trainer.tmp").replace(folder / "trainer.pt")
+    torch.save(model.state_dict(), folder / "model.tmp")
+    (folder / "model.tmp").replace(folder / "model.pt")
+    (folder / "config.json").write_text(json.dumps(model.config.to_dict()))
+    (folder / "metrics.json").write_text(json.dumps(state))
+    (folder / "vocab.json").write_text(json.dumps(list(vocab.tokens),
+                                                  ensure_ascii=False),
+                                       encoding="utf-8")
+
+
+def push(folder: Path, repo: str, into: str) -> None:
+    """A failed upload costs a copy, not the run."""
+    try:
+        from huggingface_hub import HfApi
+
+        api = HfApi()
+        api.create_repo(repo, private=True, exist_ok=True)
+        api.upload_folder(repo_id=repo, folder_path=str(folder),
+                          path_in_repo=into, ignore_patterns=["trainer.*"])
+    except Exception as exc:
+        print(f"  (could not push: {exc})", flush=True)
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data", default="out/student")
+    parser.add_argument("--train-split", default="train")
+    parser.add_argument("--teacher", default="out/teacher")
+    parser.add_argument("--repo", default="Haitam03/warsh-v3")
+    parser.add_argument("--local")
+    parser.add_argument("--sources")
+    parser.add_argument("--spans", default="out/spans.jsonl")
+    parser.add_argument("--out", default="out/student-run")
+    parser.add_argument("--width", type=int, default=256)
+    parser.add_argument("--layers", type=int, default=10)
+    parser.add_argument("--left", type=int, default=16)
+    parser.add_argument("--chunk", type=int, default=8)
+    parser.add_argument("--kl", type=float, default=1.0,
+                        help="weight of the teacher against the labels")
+    parser.add_argument("--late", type=int, default=5,
+                        help="frames of 40 ms the student may answer late")
+    parser.add_argument("--swap", type=float, default=0.4,
+                        help="share of clips with sounds exchanged")
+    parser.add_argument("--drop-over", type=int, default=4,
+                        help="drop clips the teacher hears this differently")
+    parser.add_argument("--steps", type=int, default=60000)
+    parser.add_argument("--lr", type=float, default=3e-4,
+                        help="at 1e-3 it settles on writing the commonest "
+                             "sounds and stays there")
+    parser.add_argument("--warmup", type=int, default=2000)
+    parser.add_argument("--batch-size", type=int, default=48)
+    parser.add_argument("--max-batch-seconds", type=float, default=480.0)
+    parser.add_argument("--workers", type=int, default=6)
+    parser.add_argument("--eval-every", type=int, default=1000)
+    parser.add_argument("--eval-clips", type=int, default=1000)
+    parser.add_argument("--log-every", type=int, default=50)
+    parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--no-augment", action="store_true")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--wandb")
+    parser.add_argument("--run-name")
+    parser.add_argument("--push", metavar="REPO")
+    args = parser.parse_args(argv)
+
+    import torch
+
+    from student import Config, Student, ctc, teach
+
+    torch.manual_seed(0)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    dtype = (torch.bfloat16 if device == "cuda"
+             and torch.cuda.is_bf16_supported(including_emulation=False)
+             else None)
+    data, out = Path(args.data), Path(args.out)
+    vocab = Vocab(json.loads((data / "vocab.json").read_text(encoding="utf-8")))
+    heard = Heard(Path(args.teacher))
+    print(f"the teacher heard {len(heard.where):,} clips", flush=True)
+
+    def usable(split):
+        clips = [c for c in read_examples(data / f"{split}.jsonl")
+                 if all(s in heard and heard.over(s) < args.drop_over
+                        for s in c.segment_ids)]
+        return clips
+
+    clips = usable(args.train_split)
+    if args.limit:                 # of every reciter, not the first of them
+        clips = random.Random(1).sample(clips, min(args.limit, len(clips)))
+    singles = [c for c in clips if len(c.segment_ids) == 1]
+    val = [c for c in usable("val") if len(c.segment_ids) == 1]
+    random.Random(0).shuffle(val)
+    store = lambda: ClipStore(args.repo, args.local, sources=args.sources,
+                              spans=read_spans(args.spans))
+    lessons = Lessons(clips, store(), vocab, heard, singles, args.swap,
+                      augment=not args.no_augment)
+    plain = Lessons(val[:args.eval_clips], store(), vocab, heard,
+                    augment=False)
+    # Exchanged within the unseen reciters, the same way at every scoring.
+    trick = Lessons(val[:args.eval_clips], store(), vocab, heard, val, 1.0,
+                    augment=False, always=True)
+    print(f"{len(clips):,} clips ({sum(c.seconds for c in clips) / 3600:.0f} h)"
+          f", {len(singles):,} of them single; {len(val):,} to score on",
+          flush=True)
+
+    def loader(set_, train):
+        sampler = LengthBucketSampler([c.seconds for c in set_.clips],
+                                      args.batch_size, shuffle=train,
+                                      max_batch_seconds=args.max_batch_seconds)
+        return sampler, torch.utils.data.DataLoader(
+            set_, batch_sampler=sampler, collate_fn=together,
+            num_workers=args.workers, worker_init_fn=worker_init,
+            pin_memory=device == "cuda")
+
+    model = Student(Config(vocab=len(vocab.tokens) + 1, width=args.width,
+                           layers=args.layers, left=args.left,
+                           chunk=args.chunk)).to(device)
+    decay = [p for p in model.parameters() if p.ndim > 1]
+    rest = [p for p in model.parameters() if p.ndim <= 1]
+    optimizer = torch.optim.AdamW(
+        [{"params": decay, "weight_decay": 0.02},
+         {"params": rest, "weight_decay": 0.0}], lr=args.lr,
+        betas=(0.9, 0.98))
+    step, best, epoch = 0, -1.0, 0
+    if args.resume and (out / "last" / "trainer.pt").exists():
+        model.load_state_dict(torch.load(out / "last" / "model.pt",
+                                         map_location=device))
+        state = torch.load(out / "last" / "trainer.pt", map_location=device,
+                           weights_only=False)
+        optimizer.load_state_dict(state["optimizer"])
+        step = state["step"]
+        best = state["scores"].get("best", -1.0)
+        epoch = 1000 + step            # other batches than the ones it had
+        print(f"carrying on from step {step}", flush=True)
+    print(f"{sum(p.numel() for p in model.parameters()) / 1e6:.1f}M "
+          f"parameters on {device}", flush=True)
+
+    tracker = Tracker(args.wandb, args.run_name, vars(args)).start()
+    sampler, train = loader(lessons, True)
+    _, score_plain = loader(plain, False)
+    _, score_trick = loader(trick, False)
+    pick = random.Random(step)
+    began, first, totals = time.time(), step, collections.Counter()
+    while step < args.steps:
+        lessons.epoch = sampler.epoch = epoch
+        epoch += 1
+        for batch in train:
+            if batch is None:
+                continue
+            for group in optimizer.param_groups:
+                group["lr"] = args.lr * rate_at(step, args.steps, args.warmup)
+            put = {k: v.to(device, non_blocking=True)
+                   for k, v in batch.items() if hasattr(v, "to")}
+            frames = model.frames(put["samples"])
+            # Different chunks, so that the phone may choose.
+            chunk = pick.choice([args.chunk // 2, args.chunk, args.chunk * 2])
+            with torch.autocast(device, dtype=dtype, enabled=dtype is not None):
+                logits = model(put["waves"], put["samples"], chunk=chunk)
+            by_label = ctc(logits, put["labels"], frames, put["sizes"])
+            by_teacher = teach(logits, put["target"], frames, put["has"],
+                               late=args.late)
+            loss = by_label + args.kl * by_teacher
+            optimizer.zero_grad(set_to_none=True)
+            if not torch.isfinite(loss):
+                print(f"  step {step}: loss {float(loss)}; skipped", flush=True)
+                continue
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            optimizer.step()
+            step += 1
+            totals.update(ctc=float(by_label), kl=float(by_teacher), n=1,
+                          swapped=float((~put["has"]).float().mean()),
+                          heard=float(put["samples"].sum()) / RATE)
+            if step % args.log_every == 0:
+                took, n = time.time() - began, totals["n"]
+                values = {"train/ctc": totals["ctc"] / n,
+                          "train/kl": totals["kl"] / n,
+                          "train/no_teacher": totals["swapped"] / n,
+                          "train/lr": optimizer.param_groups[0]["lr"],
+                          "speed/steps_a_second": (step - first) / took,
+                          "speed/times_real": totals["heard"] / took}
+                print(f"step {step}: " + "  ".join(
+                    f"{k.split('/')[1]} {v:.4g}" for k, v in values.items()),
+                    flush=True)
+                tracker.log(values, step=step)
+                began, first = time.time(), step
+                totals.clear()
+            if step % args.eval_every == 0 or step == args.steps:
+                scores = evaluate(model, score_plain, vocab, device, dtype)
+                tricked = evaluate(model, score_trick, vocab, device, dtype)
+                scores.update({k: v for k, v in tricked.items() if k != "per"})
+                # Both must be good: neither can be bought with the other.
+                worth = (1 - min(1.0, scores["per"])) * scores.get("listens", 1)
+                print(f"== step {step}: " + "  ".join(
+                    f"{k} {v:.4f}" for k, v in scores.items()), flush=True)
+                tracker.log({f"eval/{k}": v for k, v in scores.items()},
+                            step=step)
+                new = worth > best
+                best = max(best, worth)
+                scores["best"] = best
+                save(out / "last", model, vocab, step, scores, optimizer)
+                if new:
+                    save(out / "best", model, vocab, step, scores)
+                if args.push:
+                    push(out / "last", args.push, f"step-{step}")
+                    if new:
+                        push(out / "best", args.push, "best")
+                began, first = time.time(), step
+                totals.clear()
+            if step >= args.steps:
+                break
+    tracker.finish()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
