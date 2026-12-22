@@ -222,5 +222,5 @@ def align(log_probs: np.ndarray, ids: Sequence[int]) -> Optional[List[int]]:
     for t in range(frames - 1, -1, -1):
         if s % 2:
             best[s // 2] = max(best[s // 2], (emit[t, s], t))
-        s -= back[t, s]
+        s -= int(back[t, s])     # an int8 cannot hold a long label
     return [t for _, t in best]
