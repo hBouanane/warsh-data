@@ -433,7 +433,11 @@ async function save() {
   try {
     await api('/api/drill?id=' + encodeURIComponent(list[at].id),
               { method: 'POST', body: blob });
-    list[at].done = true; at++; show();
+    list[at].done = true;
+    // On to the next one not recorded, not merely the next: after going back
+    // for a skipped one, what follows it has been done already.
+    do at++; while (at < list.length && list[at].done);
+    show();
   } catch (e) { $('msg').textContent = e.message; $('save').disabled = false; }
 }
 document.addEventListener('keydown', (e) => {
