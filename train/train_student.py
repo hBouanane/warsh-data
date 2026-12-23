@@ -408,6 +408,11 @@ def main(argv=None) -> int:
     from student import Config, Student, ctc, teach
 
     zipformer = args.model == "zipformer"
+    # PyTorch's own convolutions, for either model. cuDNN prepares itself anew
+    # for every length of batch, and nearly all of ours are new: measured on
+    # an L4, 720 ms for the backward of the Zipformer's first convolution
+    # against 20 without it, and slower without exception for the others.
+    torch.backends.cudnn.enabled = False
     args.lr = args.lr or (0.045 if zipformer else 3e-4)
     torch.manual_seed(0)
     device = "cuda" if torch.cuda.is_available() else "cpu"
