@@ -62,13 +62,25 @@ def test_every_reciter_reads_the_tilted_ayat_and_none_kept_out():
             for a in range(1, 7)]
     rows += [{"surah": 2, "ayah": a, "hafs": H, "warsh": H}
              for a in range(1, 41)]
-    took = hafs.choose(rows, {(1, 3), (2, 4)}, 10, set(CODE))
+    names = list(hafs.RECITERS)[:2]
+    took = hafs.choose(rows, {(1, 3), (2, 4)}, 10, set(CODE), names=names)
     by = {n: {(r["surah"], r["ayah"]) for r in took if r["reciter"] == n}
-          for n in hafs.RECITERS}
+          for n in names}
     one, two = by.values()
     assert len(one) == len(two) == 10 and len(took) == 20
     assert one & two == {(1, a) for a in (1, 2, 4, 5, 6)}
     assert (2, 4) not in one | two
+
+
+def test_tilted_ayat_are_shared_out_when_there_are_enough():
+    rows = [{"surah": s, "ayah": a, "hafs": H, "warsh": W if s == 1 else H}
+            for s in (1, 2) for a in range(1, 21)]
+    long = {"surah": 3, "ayah": 1, "hafs": H * 9, "warsh": W * 9}
+    took = hafs.choose(rows + [long], set(), 8, set(CODE), longest=20,
+                       names=["hafs-basfar", "hafs-ayyoub"], share=0.5)
+    assert len(took) == 16 and sum(map(bool, map(hafs.tilted, took))) == 8
+    assert len({(r["surah"], r["ayah"]) for r in took}) == 16
+    assert {r["reciter"] for r in took} == {"hafs-basfar", "hafs-ayyoub"}
 
 
 def test_guesses_of_two_folders_are_read_together(tmp_path):

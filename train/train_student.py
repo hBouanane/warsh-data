@@ -462,6 +462,8 @@ def main(argv=None) -> int:
     parser.add_argument("--swap", type=float, default=0.3,
                         help="the share of all clips to change, if so many "
                              "can be; half of them to the same letter")
+    parser.add_argument("--also-times", type=int, default=1,
+                        help="how often each of --also is heard in a pass")
     parser.add_argument("--also", metavar="FOLDER",
                         help="more clips to learn from, made by hafs.py")
     parser.add_argument("--first", type=int, default=0,
@@ -518,7 +520,7 @@ def main(argv=None) -> int:
         more = [c for c in read_examples(also / "clips.jsonl")
                 if c.example_id in heard]
         print(f"and {len(more):,} clips of {also}", flush=True)
-        clips += more
+        clips += more * args.also_times
     val = [c for c in usable("val") if len(c.segment_ids) == 1]
     random.Random(0).shuffle(val)
     spans = {**read_spans(args.spans),

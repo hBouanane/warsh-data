@@ -34,7 +34,11 @@ import numpy as np
 
 RECITERS = {"hafs-husary": ("Husary_64kbps", "mahmoud-khalil-al-hussary"),
             "hafs-abdulbasit": ("Abdul_Basit_Murattal_64kbps",
-                                "abdulbasit-abdulsamad")}
+                                "abdulbasit-abdulsamad"),
+            "hafs-minshawy": ("Minshawy_Murattal_128kbps", "hafs-minshawy"),
+            "hafs-basfar": ("Abdullah_Basfar_192kbps", "hafs-basfar"),
+            "hafs-hudhaify": ("Hudhaify_128kbps", "hafs-hudhaify"),
+            "hafs-ayyoub": ("Muhammad_Ayyoub_128kbps", "hafs-ayyoub")}
 """Where each is on everyayah.com, and who that is in our own corpus."""
 
 
@@ -83,22 +87,28 @@ def tilted(row: dict) -> int:
 
 
 def choose(rows: List[dict], keep_out: set, each: int, vocab: set,
-           seed: int = 0) -> List[dict]:
-    """``each`` ayat for every reciter. Those with a tilted word come first
-    and are read by all of them; the others are shared out."""
+           seed: int = 0, names: Sequence[str] = (), longest: int = 110,
+           share: float = 1.0) -> List[dict]:
+    """``each`` ayat for every one of ``names``, up to ``share`` of them with
+    a tilted word. Those are read by all, if there are too few to share out;
+    the others are shared out."""
+    names = names or list(RECITERS)
     rng = random.Random(seed)
     fit = [r for r in rows if (r["surah"], r["ayah"]) not in keep_out
-           and 8 <= sum(map(len, r["hafs"])) <= 110
+           and 8 <= sum(map(len, r["hafs"])) <= longest
            and all(t in vocab for word in r["hafs"] + r["warsh"]
                    for t in word)]
     rng.shuffle(fit)
-    tilt = [r for r in fit if tilted(r)][:each]
+    tilt = [r for r in fit if tilted(r)]
     rest = [r for r in fit if not tilted(r)]
-    more = each - len(tilt)
+    some = min(round(each * share), len(tilt))
+    apart = len(tilt) >= some * len(names)
+    more = each - some
     took = []
-    for n, name in enumerate(RECITERS):
+    for n, name in enumerate(names):
+        mine = tilt[n * some:(n + 1) * some] if apart else tilt[:some]
         took += [{**r, "reciter": name}
-                 for r in tilt + rest[n * more:(n + 1) * more]]
+                 for r in mine + rest[n * more:(n + 1) * more]]
     rng.shuffle(took)
     return took
 
@@ -190,7 +200,10 @@ def choose_ayat(args) -> None:
     vocab = set(json.loads(Path(args.vocab).read_text(encoding="utf-8")))
     keep_out = {tuple(map(int, ref.split(":"))) for ref in
                 Path(args.keep_out).read_text(encoding="utf-8").split()}
-    took = choose(rows, keep_out, args.each, vocab)
+    took = choose(rows, keep_out, args.each, vocab, names=args.names,
+                  longest=args.longest, share=args.share)
+    if args.add_to:
+        took = json.loads(Path(args.add_to).read_text(encoding="utf-8")) + took
     Path(args.out).write_text(
         "[" + ",\n".join(json.dumps(r, ensure_ascii=False,
                                     separators=(",", ":"))
@@ -376,6 +389,11 @@ def main(argv=None) -> None:
     mid.add_argument("--each", type=int, required=True,
                      help="ayat of each reciter")
     mid.add_argument("--out", required=True)
+    mid.add_argument("--names", nargs="+", choices=list(RECITERS), default=())
+    mid.add_argument("--longest", type=int, default=110, help="in sounds")
+    mid.add_argument("--share", type=float, default=1.0,
+                     help="the most of them that may have a tilted word")
+    mid.add_argument("--add-to", help="an earlier choice, to add this to")
     mid.set_defaults(run=choose_ayat)
     two = sub.add_parser("make")
     two.add_argument("--picked", required=True)

@@ -270,10 +270,13 @@ if [ "$JOB" = student ]; then
   # Hafs's recitation of words Warsh says another way, for --also. Kept out
   # of $WORK/flac, where the recordings are counted, and linked into it.
   if [ "$(meta hafs)" = yes ]; then
+    # Another choice of ayat makes another folder; "now" is the present one.
+    MADE="$WORK/hafs/clips-$(md5sum train/hafs_ayat.json | cut -c1-8)"
     python -u -W ignore train/hafs.py make --picked train/hafs_ayat.json \
       --vocab "$STUDENT/data/vocab.json" --flac "$WORK/hafs/flac" \
-      --out "$WORK/hafs/clips" \
+      --out "$MADE" \
       --teacher Haitam03/warsh-ctc-v2 --revision 98bcfa3c96 --subfolder last
+    ln -sfn "$MADE" "$WORK/hafs/now"
     for d in "$WORK"/hafs/flac/*; do ln -sfn "$d" "$WORK/flac/$(basename "$d")"; done
   fi
   # Which letters can be exchanged for which, for --swaps. No audio is made.
