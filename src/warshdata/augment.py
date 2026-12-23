@@ -20,6 +20,7 @@ phone error from 7.4% to 4.2% within a thousand steps.
 
 from __future__ import annotations
 
+import functools
 import random
 from dataclasses import dataclass
 from pathlib import Path
@@ -223,10 +224,38 @@ def _fft_convolve(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     still with every core busy.
     """
     n = a.size + b.size - 1
-    size = 1 << max(0, (n - 1).bit_length())
+    size = _quick(n)
     out = np.fft.irfft(np.fft.rfft(a.astype(np.float64), size) *
                        np.fft.rfft(b.astype(np.float64), size), size)
     return out[:n]
+
+
+@functools.lru_cache(maxsize=None)
+def _smooth(limit: int) -> np.ndarray:
+    """Every number up to ``limit`` made of twos, threes and fives."""
+    found = [2 ** a * 3 ** b * 5 ** c
+             for a in range(limit.bit_length())
+             for b in range(limit.bit_length())
+             for c in range(limit.bit_length())
+             if 2 ** a * 3 ** b * 5 ** c <= limit]
+    return np.array(sorted(found))
+
+
+def _quick(n: int) -> int:
+    """The next length up that an FFT is quick at.
+
+    A clip is as long as it happens to be, and an FFT over a length with a
+    large prime in it takes ten times one over its neighbour.
+    """
+    sizes = _smooth(1 << 24)
+    return int(sizes[np.searchsorted(sizes, n)]) if n <= sizes[-1] else n
+
+
+@functools.lru_cache(maxsize=None)
+def _has_ffmpeg() -> bool:
+    """Asked once: looking along PATH took 15 ms, two or three times a clip."""
+    import shutil
+    return shutil.which("ffmpeg") is not None
 
 
 TARGET_RATE = 11.5
@@ -325,6 +354,98 @@ def change_voice(wave: np.ndarray, rng: random.Random,
     return _ffmpeg_filter(wave, chain)
 
 
+@functools.lru_cache(maxsize=None)
+def _av():
+    """ffmpeg's libraries inside this process, or None if not installed.
+
+    Starting the ffmpeg program takes 80 ms and stretching a ten-second clip
+    takes 13. Two or three starts to a clip was most of what the data workers
+    did, and the GPU waited on them.
+    """
+    try:
+        import av
+    except ImportError:
+        return None
+    av.logging.set_level(None)
+    return av
+
+
+def _pull(graph, av) -> list:
+    out = []
+    while True:
+        try:
+            out.append(graph.pull().to_ndarray().reshape(-1))
+        except (av.error.BlockingIOError, av.error.EOFError):
+            return out
+
+
+def _frames(pcm: np.ndarray, av, size: int = 4096):
+    for at in range(0, pcm.size, size):
+        frame = av.AudioFrame.from_ndarray(pcm[None, at:at + size],
+                                           format="s16", layout="mono")
+        frame.sample_rate, frame.pts = SAMPLE_RATE, at
+        yield frame
+
+
+def _av_filter(wave: np.ndarray, chain: str, av) -> np.ndarray:
+    """The same filter chain, without starting a program for it."""
+    graph = av.filter.Graph()
+    last = graph.add_abuffer(sample_rate=SAMPLE_RATE, format="s16",
+                             layout="mono")
+    for step in chain.split(","):
+        node = graph.add(*step.split("=", 1))
+        last.link_to(node)
+        last = node
+    for step in (("aformat", f"sample_fmts=s16:sample_rates={SAMPLE_RATE}"),
+                 ("abuffersink",)):
+        node = graph.add(*step)
+        last.link_to(node)
+        last = node
+    graph.configure()
+    out = []
+    for frame in _frames((np.clip(wave, -1.0, 1.0) * 32767).astype("<i2"), av):
+        graph.push(frame)
+        out += _pull(graph, av)
+    graph.push(None)
+    out += _pull(graph, av)
+    return np.concatenate(out).astype(np.float32) / 32767.0
+
+
+def _av_codec(wave: np.ndarray, name: str, container: str, bitrate: int,
+              sample_rate: int, av) -> np.ndarray:
+    """Encode and decode in memory."""
+    import io
+
+    packed = io.BytesIO()
+    with av.open(packed, "w", format=container) as sink:
+        stream = sink.add_stream(name, rate=sample_rate)
+        stream.codec_context.layout = "mono"
+        stream.codec_context.bit_rate = bitrate * 1000
+        for frame in _frames((np.clip(wave, -1.0, 1.0) * 32767).astype("<i2"),
+                             av):
+            sink.mux(stream.encode(frame))
+        sink.mux(stream.encode(None))
+    packed.seek(0)
+    out = []
+    even = av.AudioResampler(format="s16", layout="mono", rate=sample_rate)
+    with av.open(packed) as source:
+        for frame in source.decode(audio=0):
+            out += [f.to_ndarray().reshape(-1) for f in even.resample(frame)]
+    out += [f.to_ndarray().reshape(-1) for f in even.resample(None)]
+    late = LATE.get(name, 0)
+    return np.concatenate(out)[late:].astype(np.float32) / 32767.0
+
+
+LATE = {"aac": 1024, "libmp3lame": 529}
+"""Samples an encoder adds in front that nothing takes off again.
+
+It matters where a clip's sounds are matched to times. Through the ffmpeg
+program an mp3 came back 1,105 samples late, 69 ms, and aac not at all: m4a
+cannot be written to a pipe, so it failed every time and the clip was returned
+as it was. Nothing trained before December 2026 has heard aac.
+"""
+
+
 def _ffmpeg_filter(wave: np.ndarray, chain: str) -> np.ndarray:
     """Run one ffmpeg filter chain over raw PCM, in and out through pipes.
 
@@ -337,10 +458,16 @@ def _ffmpeg_filter(wave: np.ndarray, chain: str) -> np.ndarray:
     writes stdin and drains stdout in one selector loop, which is the point
     of it.
     """
-    import shutil
     import subprocess
 
-    if wave.size < 256 or not shutil.which("ffmpeg"):
+    if wave.size < 256:
+        return wave
+    if _av() is not None:
+        try:
+            return _av_filter(wave, chain, _av())
+        except Exception:
+            pass                       # the program can still do it
+    if not _has_ffmpeg():
         return wave
     pcm = (np.clip(wave, -1.0, 1.0) * 32767).astype("<i2").tobytes()
     proc = subprocess.Popen(
@@ -377,10 +504,11 @@ def band_limit(wave: np.ndarray, rng: random.Random,
     low, high = band_hz
     low = rng.uniform(low * 0.5, low)
     high = rng.uniform(high, min(high * 1.1, sample_rate / 2 - 100))
-    spectrum = np.fft.rfft(wave)
-    freqs = np.fft.rfftfreq(wave.size, 1 / sample_rate)
+    size = _quick(wave.size)
+    spectrum = np.fft.rfft(wave, size)
+    freqs = np.fft.rfftfreq(size, 1 / sample_rate)
     spectrum[(freqs < low) | (freqs > high)] = 0
-    return np.fft.irfft(spectrum, n=wave.size).astype(np.float32)
+    return np.fft.irfft(spectrum, size)[:wave.size].astype(np.float32)
 
 
 def _gentle(config: AugmentConfig) -> AugmentConfig:
@@ -472,7 +600,7 @@ def augment(wave: np.ndarray, config: AugmentConfig = None,
 #: or a messaging app uses, AAC what a phone records to, MP3 what anything
 #: downloaded from the web has been through -- often more than once.
 CODECS = (("libopus", "ogg", (12, 32)),
-          ("aac", "m4a", (24, 64)),
+          ("aac", "adts", (24, 64)),
           ("libmp3lame", "mp3", (32, 96)))
 
 
@@ -492,15 +620,22 @@ def codec(wave: np.ndarray, rng: random.Random,
     fails -- a missing encoder should cost a weaker augmentation, not a dead
     training run.
     """
-    import shutil
     import subprocess
     import threading
 
-    if wave.size < 256 or not shutil.which("ffmpeg"):
+    if wave.size < 256:
         return wave
 
     name, container, bitrates = rng.choice(list(codecs))
     bitrate = rng.randint(*bitrates)
+    if _av() is not None:
+        try:
+            return _as_long(_av_codec(wave, name, container, bitrate,
+                                      sample_rate, _av()), wave.size)
+        except Exception:
+            pass                       # the program can still do it
+    if not _has_ffmpeg():
+        return wave
     pcm = (np.clip(wave, -1.0, 1.0) * 32767).astype("<i2").tobytes()
     quiet = ["-loglevel", "error", "-nostdin"]
     raw_in = ["-f", "s16le", "-ar", str(sample_rate), "-ac", "1", "-i", "pipe:0"]
@@ -548,15 +683,17 @@ def codec(wave: np.ndarray, rng: random.Random,
 
     if not out_bytes:
         return wave
-    out = np.frombuffer(out_bytes, dtype="<i2").astype(np.float32) / 32767.0
-    # A codec may hand back a slightly different length. The label describes
-    # the speech, not the sample count, but a drifting length upsets the
-    # frame arithmetic, so it is trimmed or padded back.
-    if out.size > wave.size:
-        out = out[: wave.size]
-    elif out.size < wave.size:
-        out = np.pad(out, (0, wave.size - out.size))
-    return out.astype(np.float32)
+    return _as_long(np.frombuffer(out_bytes, dtype="<i2").astype(np.float32)
+                    / 32767.0, wave.size)
+
+
+def _as_long(out: np.ndarray, size: int) -> np.ndarray:
+    """A codec may hand back a slightly different length. The label describes
+    the speech, not the sample count, but a drifting length upsets the frame
+    arithmetic, so it is trimmed or padded back."""
+    if out.size < size:
+        out = np.pad(out, (0, size - out.size))
+    return out[:size].astype(np.float32)
 
 
 def breath_decay(wave: np.ndarray, rng: random.Random,

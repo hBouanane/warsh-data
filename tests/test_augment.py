@@ -80,9 +80,9 @@ def test_breath_decay_attenuates_the_tail_and_keeps_the_head(speech):
 def test_codec_survives_a_missing_ffmpeg(monkeypatch, speech):
     """A missing encoder should cost a weaker augmentation, not a dead run."""
     import random
-    import shutil
 
-    monkeypatch.setattr(shutil, "which", lambda name: None)
+    monkeypatch.setattr(A, "_has_ffmpeg", lambda: False)
+    monkeypatch.setattr(A, "_av", lambda: None)
     assert np.array_equal(A.codec(speech, random.Random(0)), speech)
 
 
@@ -263,3 +263,48 @@ def test_the_quiet_ends_of_the_ranges_stay_where_they_were_judged():
     assert c.snr_db[0] >= 5.0
     assert c.gain_db[0] >= -9.0
     assert A._gentle(c).snr_db[0] >= 12.0
+
+
+@pytest.mark.parametrize("change", [
+    lambda A, w: A._ffmpeg_filter(w, "atempo=1.4000"),
+    lambda A, w: A._ffmpeg_filter(w, "atempo=2.0,atempo=1.0500"),
+    lambda A, w: A._ffmpeg_filter(
+        w, "asetrate=19200,aresample=16000,atempo=0.8333"),
+])
+def test_inside_the_process_is_as_good_as_the_program(monkeypatch, change):
+    """Same length, and each sound at the same moment and pitch."""
+    from warshdata import augment as A
+    if A._av() is None or not A._has_ffmpeg():
+        pytest.skip("needs both")
+    t = np.arange(16000 * 3) / 16000
+    f = np.where((t * 2).astype(int) % 2, 440.0, 900.0)
+    w = (0.4 * np.sin(2 * np.pi * np.cumsum(f) / 16000)
+         * (np.sin(2 * np.pi * 1.5 * t) > -0.8)).astype(np.float32)
+    here = change(A, w)
+    # No falling back: that would compare the program with itself.
+    monkeypatch.setattr(A, "_av", lambda: None)
+    there = change(A, w)
+    assert abs(here.size - there.size) <= 320
+    n = min(here.size, there.size) // 512 * 512
+    look = lambda x: np.abs(np.fft.rfft(
+        x[:n].reshape(-1, 512) * np.hanning(512))).ravel()
+    assert np.corrcoef(look(here), look(there))[0, 1] > 0.95
+
+
+@pytest.mark.parametrize("kind", [("libopus", "ogg", (24, 24)),
+                                  ("aac", "adts", (48, 48)),
+                                  ("libmp3lame", "mp3", (64, 64))])
+def test_a_codec_changes_the_sound_and_not_when_it_is(kind):
+    import random
+    if A._av() is None:
+        pytest.skip("needs av")
+    t = np.arange(48000) / 16000                    # a sweep: no two alike
+    w = (0.4 * np.sin(2 * np.pi * (300 * t + 300 * t ** 2))).astype(np.float32)
+    out = A.codec(w, random.Random(0), codecs=[kind])
+    assert out.size == w.size and not np.array_equal(out, w)
+    size = 1 << 17
+    match = np.fft.irfft(np.fft.rfft(out, size)
+                         * np.conj(np.fft.rfft(w, size)))
+    late = int(match.argmax())
+    assert min(late, size - late) <= 16             # a millisecond
+    assert match.max() / (np.linalg.norm(out) * np.linalg.norm(w)) > 0.95
