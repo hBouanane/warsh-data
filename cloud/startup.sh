@@ -145,7 +145,7 @@ uv pip install -q --no-deps -e "$WORK/warsh-data"
 # minutes -- most of the setup time on a fresh machine, paid again on every
 # rebuild.
 uv pip install -q "huggingface_hub[hf_xet]" pyarrow rapidfuzz quranic-phonemizer \
-  soundfile "transformers>=4.38" bitsandbytes wandb
+  soundfile "transformers>=4.38" bitsandbytes wandb av
 python -c "import torch; print(f'torch {torch.__version__}, cuda {torch.cuda.is_available()}')"
 
 export HF_HOME="$WORK/hf"
@@ -242,12 +242,37 @@ if [ "$JOB" = student ]; then
     --teacher Haitam03/warsh-ctc-v2 --revision 98bcfa3c96 --subfolder last \
     --sources "$WORK/flac" --spans "$WORK/dataset/spans.jsonl" \
     $(meta teach-args)
+  # Zipformer's fused kernels, if they give here what its own code gives.
+  if (cd train/zipformer_icefall && python -W ignore check_fast_kernels.py) \
+       > "$STUDENT/kernels.log" 2>&1; then
+    export ZIPFORMER_FAST_KERNELS=1
+    echo "fast kernels: checked, on"
+  else
+    echo "fast kernels: off; $(tail -1 "$STUDENT/kernels.log")"
+  fi
+  PUSH="${STUDENT_REPO:-Haitam03/warsh-student-zipformer-v1}"
+  student() {
+    # shellcheck disable=SC2068
+    python -u -W ignore train/train_student.py --data "$STUDENT/data" \
+      --teacher "$STUDENT/teacher" --sources "$WORK/flac" \
+      --spans "$WORK/dataset/spans.jsonl" --resume --workers 8 \
+      --push "$PUSH" --wandb warsh-student $@
+  }
   # shellcheck disable=SC2046
-  python -u train/train_student.py --data "$STUDENT/data" \
-    --teacher "$STUDENT/teacher" --sources "$WORK/flac" \
-    --spans "$WORK/dataset/spans.jsonl" --out "$STUDENT/run" --resume \
-    --push "${STUDENT_REPO:-Haitam03/warsh-student-v1}" \
-    --wandb warsh-student $(meta student-args)
+  student --out "$STUDENT/run" $(meta student-args)
+
+  # And then, if that was a trial and went well, the whole of it. Read now
+  # and not at the start, so that it can still be changed during the trial.
+  THEN="$(meta then-args)"
+  if [ -n "$THEN" ]; then
+    # shellcheck disable=SC2046
+    if python train/good_enough.py $(meta trial-metrics) $(meta good-enough); then
+      python -u train/teach.py --data "$STUDENT/data" --out "$STUDENT/teacher" \
+        --teacher Haitam03/warsh-ctc-v2 --revision 98bcfa3c96 --subfolder last \
+        --sources "$WORK/flac" --spans "$WORK/dataset/spans.jsonl"
+      student --out "$STUDENT/full" $(meta then-args)
+    fi
+  fi
   exit 0
 fi
 

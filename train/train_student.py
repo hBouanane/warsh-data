@@ -315,13 +315,16 @@ def rate_at(step: int, steps: int, warmup: int) -> float:
     return 0.02 + 0.98 * 0.5 * (1 + math.cos(math.pi * done))
 
 
-def save(folder: Path, model, vocab, step, scores, optimizer=None) -> None:
+def save(folder: Path, model, vocab, step, scores, optimizer=None,
+         raw=None) -> None:
+    """``raw``: the weights being trained, when ``model`` is their average."""
     import torch
 
     folder.mkdir(parents=True, exist_ok=True)
     state = {"step": step, "scores": scores}
     if optimizer is not None:
-        torch.save({**state, "optimizer": optimizer.state_dict()},
+        torch.save({**state, "optimizer": optimizer.state_dict(),
+                    "model": raw.state_dict() if raw else None},
                    folder / "trainer.tmp")
         (folder / "trainer.tmp").replace(folder / "trainer.pt")
     torch.save(model.state_dict(), folder / "model.tmp")
@@ -356,7 +359,10 @@ def main(argv=None) -> int:
     parser.add_argument("--sources")
     parser.add_argument("--spans", default="out/spans.jsonl")
     parser.add_argument("--out", default="out/student-run")
-    parser.add_argument("--width", type=int, default=256)
+    parser.add_argument("--model", choices=("zipformer", "conformer"),
+                        default="zipformer")
+    parser.add_argument("--width", type=int, default=256,
+                        help="this, --layers and --left: the conformer's")
     parser.add_argument("--layers", type=int, default=10)
     parser.add_argument("--left", type=int, default=16)
     parser.add_argument("--chunk", type=int, default=8)
@@ -369,9 +375,17 @@ def main(argv=None) -> int:
     parser.add_argument("--drop-over", type=int, default=4,
                         help="drop clips the teacher hears this differently")
     parser.add_argument("--steps", type=int, default=60000)
-    parser.add_argument("--lr", type=float, default=3e-4,
-                        help="at 1e-3 it settles on writing the commonest "
-                             "sounds and stays there")
+    parser.add_argument("--lr", type=float,
+                        help="3e-4 for the conformer, which at 1e-3 settles on "
+                             "writing the commonest sounds and stays there; "
+                             "0.045 for the zipformer, whose optimiser is "
+                             "another kind")
+    parser.add_argument("--lr-epochs", type=float, default=3.5,
+                        help="zipformer: passes after which the rate falls")
+    parser.add_argument("--average", type=float, default=0.999,
+                        help="zipformer: what is scored and saved is a running "
+                             "average of the weights, this much of it kept at "
+                             "every step")
     parser.add_argument("--warmup", type=int, default=2000)
     parser.add_argument("--batch-size", type=int, default=48)
     parser.add_argument("--max-batch-seconds", type=float, default=480.0)
@@ -385,12 +399,16 @@ def main(argv=None) -> int:
     parser.add_argument("--wandb")
     parser.add_argument("--run-name")
     parser.add_argument("--push", metavar="REPO")
+    parser.add_argument("--push-into", default="",
+                        help="folder of that repo, such as trial/")
     args = parser.parse_args(argv)
 
     import torch
 
     from student import Config, Student, ctc, teach
 
+    zipformer = args.model == "zipformer"
+    args.lr = args.lr or (0.045 if zipformer else 3e-4)
     torch.manual_seed(0)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     dtype = (torch.bfloat16 if device == "cuda"
@@ -435,21 +453,36 @@ def main(argv=None) -> int:
             num_workers=args.workers, worker_init_fn=worker_init,
             pin_memory=device == "cuda")
 
-    model = Student(Config(vocab=len(vocab.tokens) + 1, width=args.width,
-                           layers=args.layers, left=args.left,
-                           chunk=args.chunk)).to(device)
-    decay = [p for p in model.parameters() if p.ndim > 1]
-    rest = [p for p in model.parameters() if p.ndim <= 1]
-    optimizer = torch.optim.AdamW(
-        [{"params": decay, "weight_decay": 0.02},
-         {"params": rest, "weight_decay": 0.0}], lr=args.lr,
-        betas=(0.9, 0.98))
+    average = eden = None
+    if zipformer:
+        import copy
+
+        import zipformer_student as zs
+
+        model = zs.ZipStudent(zs.Config(vocab=len(vocab.tokens) + 1,
+                                        chunk=args.chunk)).to(device)
+        optimizer, eden = zs.optimiser(model, args.lr, epochs=args.lr_epochs)
+        average = copy.deepcopy(model)
+    else:
+        model = Student(Config(vocab=len(vocab.tokens) + 1, width=args.width,
+                               layers=args.layers, left=args.left,
+                               chunk=args.chunk)).to(device)
+        decay = [p for p in model.parameters() if p.ndim > 1]
+        rest = [p for p in model.parameters() if p.ndim <= 1]
+        optimizer = torch.optim.AdamW(
+            [{"params": decay, "weight_decay": 0.02},
+             {"params": rest, "weight_decay": 0.0}], lr=args.lr,
+            betas=(0.9, 0.98))
     step, best, epoch = 0, -1.0, 0
     if args.resume and (out / "last" / "trainer.pt").exists():
-        model.load_state_dict(torch.load(out / "last" / "model.pt",
-                                         map_location=device))
+        saved = torch.load(out / "last" / "model.pt", map_location=device)
         state = torch.load(out / "last" / "trainer.pt", map_location=device,
                            weights_only=False)
+        if average is None:
+            model.load_state_dict(saved)
+        else:
+            average.load_state_dict(saved)
+            model.load_state_dict(state["model"])
         optimizer.load_state_dict(state["optimizer"])
         step = state["step"]
         best = state["scores"].get("best", -1.0)
@@ -460,6 +493,9 @@ def main(argv=None) -> int:
 
     tracker = Tracker(args.wandb, args.run_name, vars(args)).start()
     sampler, train = loader(lessons, True)
+    a_pass = len(sampler._plan())
+    print(f"{a_pass:,} steps to a pass; {args.steps / a_pass:.1f} passes",
+          flush=True)
     _, score_plain = loader(plain, False)
     _, score_trick = loader(trick, False)
     pick = random.Random(step)
@@ -470,8 +506,15 @@ def main(argv=None) -> int:
         for batch in train:
             if batch is None:
                 continue
-            for group in optimizer.param_groups:
-                group["lr"] = args.lr * rate_at(step, args.steps, args.warmup)
+            if zipformer:
+                # The authors' schedules count batches of 600 seconds.
+                model.progress(step * args.max_batch_seconds / 600)
+                eden.step_batch(step)
+                eden.step_epoch(step / a_pass)
+            else:
+                for group in optimizer.param_groups:
+                    group["lr"] = args.lr * rate_at(step, args.steps,
+                                                    args.warmup)
             put = {k: v.to(device, non_blocking=True)
                    for k, v in batch.items() if hasattr(v, "to")}
             frames = model.frames(put["samples"])
@@ -487,11 +530,20 @@ def main(argv=None) -> int:
             if not torch.isfinite(loss):
                 print(f"  step {step}: loss {float(loss)}; skipped", flush=True)
                 continue
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
-            optimizer.step()
+            if zipformer:
+                # Its optimiser clips for itself, and works on sums.
+                (loss * put["sizes"].sum()).backward()
+                optimizer.step()
+                keep = min(args.average, (1 + step) / (10 + step))
+                with torch.no_grad():
+                    torch._foreach_lerp_(list(average.parameters()),
+                                         list(model.parameters()), 1 - keep)
+            else:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+                optimizer.step()
             step += 1
-            totals.update(ctc=float(by_label), kl=float(by_teacher), n=1,
+            totals.update(ctc=by_label.item(), kl=by_teacher.item(), n=1,
                           swapped=float((~put["has"]).float().mean()),
                           heard=float(put["samples"].sum()) / RATE)
             if step % args.log_every == 0:
@@ -509,8 +561,9 @@ def main(argv=None) -> int:
                 began, first = time.time(), step
                 totals.clear()
             if step % args.eval_every == 0 or step == args.steps:
-                scores = evaluate(model, score_plain, vocab, device, dtype)
-                tricked = evaluate(model, score_trick, vocab, device, dtype)
+                kept = model if average is None else average
+                scores = evaluate(kept, score_plain, vocab, device, dtype)
+                tricked = evaluate(kept, score_trick, vocab, device, dtype)
                 scores.update({k: v for k, v in tricked.items() if k != "per"})
                 # Both must be good: neither can be bought with the other.
                 worth = (1 - min(1.0, scores["per"])) * scores.get("listens", 1)
@@ -521,13 +574,16 @@ def main(argv=None) -> int:
                 new = worth > best
                 best = max(best, worth)
                 scores["best"] = best
-                save(out / "last", model, vocab, step, scores, optimizer)
+                save(out / "last", kept, vocab, step, scores, optimizer,
+                     None if average is None else model)
                 if new:
-                    save(out / "best", model, vocab, step, scores)
+                    save(out / "best", kept, vocab, step, scores)
                 if args.push:
-                    push(out / "last", args.push, f"step-{step}")
+                    push(out / "last", args.push,
+                         f"{args.push_into}step-{step}")
                     if new:
-                        push(out / "best", args.push, "best")
+                        push(out / "best", args.push,
+                             f"{args.push_into}best")
                 began, first = time.time(), step
                 totals.clear()
             if step >= args.steps:

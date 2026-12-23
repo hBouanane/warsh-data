@@ -244,6 +244,22 @@ class Listening:
         return m.head(x)[0]
 
 
+def load(folder) -> nn.Module:
+    """A trained one from its folder, whichever kind it is."""
+    import json
+    from pathlib import Path
+
+    folder = Path(folder)
+    config = json.loads((folder / "config.json").read_text(encoding="utf-8"))
+    if config.get("kind") == "zipformer":
+        import zipformer_student as zs
+        model = zs.ZipStudent(zs.Config(**config))
+    else:
+        model = Student(Config(**config))
+    model.load_state_dict(torch.load(folder / "model.pt", map_location="cpu"))
+    return model.eval()
+
+
 # ------------------------------------------------------------------- losses
 
 def teach(logits: torch.Tensor, target: torch.Tensor, lengths: torch.Tensor,
