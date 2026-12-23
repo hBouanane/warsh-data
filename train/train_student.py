@@ -1,16 +1,11 @@
-"""Train the phone's model on the labels, the teacher, and exchanged sounds.
+"""Train the phone's model on the labels and the teacher.
 
     python train/train_student.py --data out/student --teacher out/teacher \
         --sources flac --out out/student-run --push Haitam03/warsh-student-v1
 
-Every clip is learned from its label by CTC. Where the clip is as it was
-recited, the teacher's guesses are learned too. Where a sound has been
-exchanged (swaps.py) they are not: the teacher heard the original, and would
-in any case write the word it expected.
-
-Two scores are kept. PER on clean recitation says whether it hears; the share
-of exchanged sounds it writes as they now are says whether it *listens*. The
-second is the one the large model is poor at and the reason for all this.
+Every clip is learned from its label by CTC and from the teacher's guesses,
+which are moved to where the augmentation put the sounds. The score is PER on
+clean clips of reciters it does not learn from.
 """
 
 from __future__ import annotations
@@ -30,7 +25,8 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-import swaps  # noqa: E402
+from places import Places  # noqa: E402
+from reorder import Index, go_on, meet  # noqa: E402
 from teach import Heard  # noqa: E402
 from tracking import Tracker  # noqa: E402
 from train_ctc import (MAX_GAP, Clip, ClipStore, LengthBucketSampler,  # noqa: E402
@@ -49,21 +45,25 @@ def read_spans(path) -> Dict[str, tuple]:
 
 
 class Lessons:
-    """Clips with their labels, the teacher's guesses and exchanged sounds."""
+    """Clips with their labels and the teacher's guesses."""
 
     def __init__(self, clips: Sequence[Clip], store: ClipStore, vocab: Vocab,
-                 heard: Heard, donors_from: Sequence[Clip] = (),
-                 swap: float = 0.0, augment: bool = True, seed: int = 0,
-                 always: bool = False) -> None:
+                 heard: Heard, augment: bool = True, seed: int = 0,
+                 reorder: float = 0.0, voices: bool = False,
+                 places=None) -> None:
+        """``reorder`` is the share of clips that go on into another passage
+        (reorder.py); ``voices`` makes some deeper and changes their tone;
+        ``places`` has real rooms and noises (places.py)."""
         self.clips, self.store = list(clips), store
         self.vocab, self.heard = vocab, heard
-        self.swap, self.augment, self.seed = swap, augment, seed
-        self.always = always              # the same exchange every time
+        self.augment, self.seed = augment, seed
         self.epoch = 0
-        self.lenders = [c for c in donors_from if c.example_id in heard]
-        self.donors = (swaps.Donors([(c.reciter_slug, c.phonemes.split())
-                                     for c in self.lenders])
-                       if swap else None)
+        self.reorder, self.voices = reorder, voices
+        self.places = places
+        self.lenders = [c for c in self.clips if len(c.segment_ids) == 1
+                        and c.example_id in heard] if reorder else []
+        self.index = Index([(c.reciter_slug, c.phonemes.split())
+                            for c in self.lenders]) if reorder else None
 
     def __len__(self) -> int:
         return len(self.clips)
@@ -95,70 +95,96 @@ class Lessons:
             out.extend(at + float(t) * size for t in self.heard.times(part))
         return out if len(out) == len(clip.phonemes.split()) else None
 
+    def said(self, clip: Clip, seconds: float):
+        """``(when, ids, probabilities)`` of the teacher's guesses."""
+        starts = self.starts(clip)
+        if starts is None or any(s not in self.heard for s in clip.segment_ids):
+            return None
+        alone, when, ids, probs = len(starts) == 1, [], [], []
+        for part, at in zip(clip.segment_ids, starts):
+            i, p = self.heard.guesses(part)
+            size = self._length(part, seconds, alone)
+            when.append(at + (np.arange(len(i)) + 0.5) / len(i) * size)
+            ids.append(i)
+            probs.append(p)
+        return tuple(map(np.concatenate, (when, ids, probs)))
+
     def teacher(self, clip: Clip, seconds: float, lead: float, stretch: float,
                 frames: int) -> Optional[np.ndarray]:
+        return self._lay(self.said(clip, seconds), lead, stretch, frames)
+
+    def _lay(self, said, lead: float, stretch: float, frames: int
+             ) -> Optional[np.ndarray]:
         """The teacher's guesses, laid on the student's frames.
 
         The teacher answers twice as often. Of the frames that fall in one of
         the student's, the one with the most to say is kept: a sound lasts a
         single frame there, and an average would half bury it.
         """
-        starts = self.starts(clip)
-        if starts is None or any(s not in self.heard for s in clip.segment_ids):
+        if said is None:
             return None
+        when, ids, probs = said
         out = np.zeros((frames, len(self.vocab.tokens) + 1), np.float32)
         out[:, 0] = 1.0
-        said = np.zeros(frames, np.float32)
-        alone = len(starts) == 1
-        for part, at in zip(clip.segment_ids, starts):
-            ids, probs = self.heard.guesses(part)
-            size = self._length(part, seconds, alone)
-            when = lead + (at + (np.arange(len(ids)) + 0.5) / len(ids) * size
-                           ) * stretch
-            to = (when * RATE / FRAME).astype(int)
-            blank = np.where(ids == 0, probs, 0).sum(-1)
-            for f, (k, sound) in enumerate(zip(to, 1.0 - blank)):
-                if 0 <= k < frames and sound > said[k]:
-                    said[k] = sound
-                    out[k] = 0.0
-                    out[k, ids[f]] = probs[f]
+        most = np.zeros(frames, np.float32)
+        to = ((lead + when * stretch) * RATE / FRAME).astype(int)
+        blank = np.where(ids == 0, probs, 0).sum(-1)
+        for f, (k, sound) in enumerate(zip(to, 1.0 - blank)):
+            if 0 <= k < frames and sound > most[k]:
+                most[k] = sound
+                out[k] = 0.0
+                out[k, ids[f]] = probs[f]
         return out / out.sum(-1, keepdims=True)
 
-    def _lend(self, n: int):
-        clip = self.lenders[n]
-        wave = self.store.waveform(clip)
-        if wave is None:
+    def _go_on(self, clip: Clip, wave: np.ndarray, rng: random.Random):
+        """``(wave, tokens, guesses)`` going on elsewhere, or None."""
+        tokens, seconds = clip.phonemes.split(), wave.size / RATE
+        options = [(i, p) for i, p in
+                   self.index.options(clip.reciter_slug, tokens, -1)
+                   if self.lenders[p.clip].example_id != clip.example_id]
+        times = self.times(clip, seconds) if options else None
+        if times is None:
             return None
-        times = self.times(clip, wave.size / RATE)
-        return None if times is None else (wave, times)
+        for i, place in rng.sample(options, min(4, len(options))):
+            other = self.lenders[place.clip]
+            # Its batch was made for a clip of this length.
+            if times[i] + other.seconds * (1 - place.i / len(
+                    other.phonemes.split())) > clip.seconds + 1.5:
+                continue
+            tail = self.store.waveform(other)
+            if tail is None:
+                continue
+            its = self.times(other, tail.size / RATE)
+            cuts = its and meet(wave, times, i, tail, its, place.i)
+            if not cuts:
+                continue
+            made, moved = go_on(wave, cuts[0], tail, cuts[1])
+            if made.size > (clip.seconds + 1.5) * RATE:
+                continue
+            w, k, p = self.said(clip, seconds)
+            w2, k2, p2 = self.said(other, tail.size / RATE)
+            a, b = w < cuts[0] / RATE, w2 >= cuts[1] / RATE
+            return (made, tokens[:i] + other.phonemes.split()[place.i:],
+                    (np.concatenate([w[a], w2[b] + moved]),
+                     np.concatenate([k[a], k2[b]]),
+                     np.concatenate([p[a], p2[b]])))
+        return None
 
     def __getitem__(self, n: int):
         clip = self.clips[n]
-        rng = random.Random(f"{self.seed}/{0 if self.always else self.epoch}/{n}")
+        rng = random.Random(f"{self.seed}/{self.epoch}/{n}")
         if len(clip.segment_ids) > 1 and self.store.from_source(clip) is None:
             return None              # a join with no recording has no timings
         wave = self.store.waveform(clip)
         if wave is None or wave.size < RATE // 4:
             return None
-        tokens, changed = clip.phonemes.split(), []
-        if self.donors and rng.random() < self.swap:
-            times = self.times(clip, wave.size / RATE)
-            changes = self.donors.choose(
-                clip.reciter_slug, tokens, rng, rng.randint(1, 3)
-                if not self.always else 1) if times else []
-            changes = [c for c in changes
-                       if self.lenders[c[2].clip].example_id != clip.example_id]
-            if changes:
-                was = tokens
-                wave, tokens, _ = swaps.apply(wave, tokens, times, changes,
-                                              self._lend)
-                changed = [i for i, (a, b) in enumerate(zip(was, tokens))
-                           if a != b]
-                original = [was[i] for i in changed]
-        if self.always and not changed:
-            return None
-        seconds, stretch = wave.size / RATE, 1.0
-        lead = 0.0
+        tokens = clip.phonemes.split()
+        said, made = self.said(clip, wave.size / RATE), None
+        if self.index and rng.random() < self.reorder:
+            made = self._go_on(clip, wave, rng)
+        if made:
+            wave, tokens, said = made
+        stretch, lead = 1.0, 0.0
         if self.augment:
             wave, stretch, lead = self._spoil(wave, rng)
         # Every label ends in a stop, and a stop is silence. A model that may
@@ -172,17 +198,15 @@ class Lessons:
         frames = int(math.ceil(wave.size / FRAME))
         return {"wave": wave, "labels": self.vocab.encode(" ".join(tokens)),
                 "tokens": tokens, "id": clip.example_id,
-                "teacher": None if changed else self.teacher(
-                    clip, seconds, lead, stretch, frames),
-                "changed": ([(i, o, tokens[i]) for i, o in
-                             zip(changed, original)] if changed else [])}
+                "moved": bool(made),
+                "teacher": self._lay(said, lead, stretch, frames)}
 
     def _spoil(self, wave, rng):
         """The usual augmentation, keeping track of where things went."""
         import dataclasses
 
         from warshdata.augment import (AugmentConfig, augment, change_tempo,
-                                       _gentle)
+                                       change_tone, change_voice, _gentle)
 
         config, stretch = AugmentConfig(), 1.0
         if rng.random() < config.speed_prob:
@@ -198,7 +222,25 @@ class Lessons:
         wave = np.concatenate([quiet, wave])
         config = dataclasses.replace(config, speed_prob=0.0, silence_prob=0.0)
         size = wave.size
-        wave = augment(wave, config, seed=rng.randrange(1 << 30))
+        if self.voices and config.voice_prob:
+            # Children and women from augment(); here deeper men, and the
+            # tone of another chest, room or microphone.
+            if rng.random() < 0.25:
+                config = dataclasses.replace(config, voice_prob=0.0)
+                wave = change_voice(wave, rng, (0.88, 1.08))
+            if rng.random() < 0.4:
+                wave = change_tone(wave, rng)
+        noises = clap = None
+        if self.places:
+            # Mostly real, and sometimes still made up, which is never the
+            # same twice.
+            if rng.random() < 0.75:
+                noise = self.places.noise(rng, wave.size)
+                noises = None if noise is None else [noise]
+            if rng.random() < 0.75:
+                clap = self.places.room(rng)
+        wave = augment(wave, config, seed=rng.randrange(1 << 30),
+                       noises=noises, clap=clap)
         # A codec may add or lose a few milliseconds at the ends.
         wave = (wave[:size] if wave.size >= size
                 else np.pad(wave, (0, size - wave.size)))
@@ -230,8 +272,7 @@ def together(batch):
             "sizes": torch.tensor([len(b["labels"]) for b in batch]),
             "target": target,
             "has": torch.tensor([b["teacher"] is not None for b in batch]),
-            "tokens": [b["tokens"] for b in batch],
-            "changed": [b["changed"] for b in batch]}
+            "tokens": [b["tokens"] for b in batch]}
 
 
 # ------------------------------------------------------------------ scoring
@@ -274,8 +315,6 @@ def evaluate(model, loader, vocab, device, dtype=None) -> Dict[str, float]:
 
     model.eval()
     wrong = total = 0
-    fate: Dict[str, collections.Counter] = collections.defaultdict(
-        collections.Counter)
     with torch.no_grad():
         for batch in loader:
             if batch is None:
@@ -285,25 +324,11 @@ def evaluate(model, loader, vocab, device, dtype=None) -> Dict[str, float]:
                 logits = model(batch["waves"].to(device), samples)
             said = write_down(logits.cpu(), model.frames(batch["samples"]),
                               vocab)
-            for want, got, changed in zip(batch["tokens"], said,
-                                          batch["changed"]):
+            for want, got in zip(batch["tokens"], said):
                 wrong += edits(want, got)
                 total += len(want)
-                for i, was, now in changed:
-                    h = heard_at(want, got, i)
-                    fate[f"{was}>{now}"]["now" if h == now else
-                                         "was" if h == was else "other"] += 1
     model.train()
-    out = {"per": wrong / max(total, 1)}
-    if fate:
-        every = sum(fate.values(), collections.Counter())
-        n = sum(every.values())
-        out.update(listens=every["now"] / n, corrects=every["was"] / n)
-        for name in ("ð>d", "θ>t", "ɛ:>a:"):
-            if name in fate:
-                out[f"listens {name}"] = (fate[name]["now"]
-                                          / sum(fate[name].values()))
-    return out
+    return {"per": wrong / max(total, 1)}
 
 
 # ----------------------------------------------------------------- training
@@ -370,8 +395,6 @@ def main(argv=None) -> int:
                         help="weight of the teacher against the labels")
     parser.add_argument("--late", type=int, default=5,
                         help="frames of 40 ms the student may answer late")
-    parser.add_argument("--swap", type=float, default=0.4,
-                        help="share of clips with sounds exchanged")
     parser.add_argument("--drop-over", type=int, default=4,
                         help="drop clips the teacher hears this differently")
     parser.add_argument("--steps", type=int, default=60000)
@@ -395,6 +418,14 @@ def main(argv=None) -> int:
     parser.add_argument("--log-every", type=int, default=50)
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--no-augment", action="store_true")
+    parser.add_argument("--places", metavar="FOLDER",
+                        help="real rooms and noises (openslr.org/28)")
+    parser.add_argument("--first", type=int, default=0,
+                        help="learn only from the clips teach.py --limit takes")
+    parser.add_argument("--reorder", type=float, default=0.0,
+                        help="share of clips that go on into another passage")
+    parser.add_argument("--voices", action="store_true",
+                        help="deeper voices and other tones as well")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--wandb")
     parser.add_argument("--run-name")
@@ -431,22 +462,26 @@ def main(argv=None) -> int:
         return clips
 
     clips = usable(args.train_split)
+    if args.first:
+        alone = [c for c in read_examples(data / f"{args.train_split}.jsonl")
+                 if len(c.segment_ids) == 1]
+        taken = {c.example_id for c in random.Random(0).sample(
+            alone, min(args.first, len(alone)))}
+        clips = [c for c in clips if taken.issuperset(c.segment_ids)]
     if args.limit:                 # of every reciter, not the first of them
         clips = random.Random(1).sample(clips, min(args.limit, len(clips)))
-    singles = [c for c in clips if len(c.segment_ids) == 1]
     val = [c for c in usable("val") if len(c.segment_ids) == 1]
     random.Random(0).shuffle(val)
     store = lambda: ClipStore(args.repo, args.local, sources=args.sources,
                               spans=read_spans(args.spans))
-    lessons = Lessons(clips, store(), vocab, heard, singles, args.swap,
-                      augment=not args.no_augment)
+    lessons = Lessons(clips, store(), vocab, heard,
+                      augment=not args.no_augment, reorder=args.reorder,
+                      voices=args.voices,
+                      places=Places(args.places) if args.places else None)
     plain = Lessons(val[:args.eval_clips], store(), vocab, heard,
                     augment=False)
-    # Exchanged within the unseen reciters, the same way at every scoring.
-    trick = Lessons(val[:args.eval_clips], store(), vocab, heard, val, 1.0,
-                    augment=False, always=True)
     print(f"{len(clips):,} clips ({sum(c.seconds for c in clips) / 3600:.0f} h)"
-          f", {len(singles):,} of them single; {len(val):,} to score on",
+          f"; {len(val):,} to score on",
           flush=True)
 
     def loader(set_, train):
@@ -502,7 +537,6 @@ def main(argv=None) -> int:
     print(f"{a_pass:,} steps to a pass; {args.steps / a_pass:.1f} passes",
           flush=True)
     _, score_plain = loader(plain, False)
-    _, score_trick = loader(trick, False)
     pick = random.Random(step)
     began, first, totals = time.time(), step, collections.Counter()
     while step < args.steps:
@@ -549,13 +583,11 @@ def main(argv=None) -> int:
                 optimizer.step()
             step += 1
             totals.update(ctc=by_label.item(), kl=by_teacher.item(), n=1,
-                          swapped=float((~put["has"]).float().mean()),
                           heard=float(put["samples"].sum()) / RATE)
             if step % args.log_every == 0:
                 took, n = time.time() - began, totals["n"]
                 values = {"train/ctc": totals["ctc"] / n,
                           "train/kl": totals["kl"] / n,
-                          "train/no_teacher": totals["swapped"] / n,
                           "train/lr": optimizer.param_groups[0]["lr"],
                           "speed/steps_a_second": (step - first) / took,
                           "speed/times_real": totals["heard"] / took}
@@ -568,10 +600,7 @@ def main(argv=None) -> int:
             if step % args.eval_every == 0 or step == args.steps:
                 kept = model if average is None else average
                 scores = evaluate(kept, score_plain, vocab, device, dtype)
-                tricked = evaluate(kept, score_trick, vocab, device, dtype)
-                scores.update({k: v for k, v in tricked.items() if k != "per"})
-                # Both must be good: neither can be bought with the other.
-                worth = (1 - min(1.0, scores["per"])) * scores.get("listens", 1)
+                worth = 1 - min(1.0, scores["per"])
                 print(f"== step {step}: " + "  ".join(
                     f"{k} {v:.4f}" for k, v in scores.items()), flush=True)
                 tracker.log({f"eval/{k}": v for k, v in scores.items()},

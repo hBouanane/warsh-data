@@ -28,8 +28,8 @@ from typing import Optional, Sequence
 
 import numpy as np
 
-__all__ = ["AugmentConfig", "augment", "pad_silence", "add_noise", "reverb",
-           "change_tempo", "change_voice", "apply_gain", "band_limit", "codec",
+__all__ = ["AugmentConfig", "augment", "pad_silence", "add_noise", "reverb", "in_room",
+           "change_tempo", "change_voice", "change_tone", "apply_gain", "band_limit", "codec",
            "breath_decay"]
 
 SAMPLE_RATE = 16000
@@ -211,6 +211,22 @@ def reverb(wave: np.ndarray, rng: random.Random, rt60: tuple = (0.1, 0.7),
     return ((1.0 - mix) * wave + mix * wet_signal).astype(np.float32)
 
 
+def in_room(wave: np.ndarray, clap: np.ndarray, rng: random.Random,
+            wet: tuple = (0.3, 0.8)) -> np.ndarray:
+    """The clip in a real room, given what that room does to a clap.
+
+    ``clap`` starts at the clap itself, so nothing moves in time and a label
+    says when as well as it did.
+    """
+    heard = _fft_convolve(wave, clap)[:wave.size]
+    level = np.sqrt(np.mean(wave.astype(np.float64) ** 2))
+    heard = heard * (level / (np.sqrt(np.mean(heard ** 2)) + 1e-12))
+    if float(clap[0]) < 0:             # or it would cancel what it joins
+        heard = -heard
+    mix = rng.uniform(*wet)
+    return ((1.0 - mix) * wave + mix * heard).astype(np.float32)
+
+
 def _fft_convolve(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     """``np.convolve(a, b)``, by FFT.
 
@@ -352,6 +368,27 @@ def change_voice(wave: np.ndarray, rng: random.Random,
         back /= 0.5
     chain += f",atempo={back:.4f}"
     return _ffmpeg_filter(wave, chain)
+
+
+def change_tone(wave: np.ndarray, rng: random.Random, most_db: float = 5.0
+                ) -> np.ndarray:
+    """Make the voice a little brighter, darker, thinner or fuller.
+
+    A smooth curve over pitch, never more than ``most_db`` either way: enough
+    for another chest or microphone, not enough to turn one sound into
+    another, which sharp peaks could.
+    """
+    if not wave.size:
+        return wave
+    size = _quick(wave.size)
+    at = np.log2(np.maximum(np.fft.rfftfreq(size, 1 / SAMPLE_RATE), 60.0))
+    points = np.log2([60, 200, 600, 1800, 4000, 8000])
+    curve = np.interp(at, points, [rng.uniform(-most_db, most_db)
+                                   for _ in points])
+    out = np.fft.irfft(np.fft.rfft(wave, size) * 10 ** (curve / 20), size)
+    out = out[:wave.size]
+    out *= np.sqrt(np.mean(wave ** 2) / (np.mean(out ** 2) + 1e-12))
+    return out.astype(np.float32)
 
 
 @functools.lru_cache(maxsize=None)
@@ -540,9 +577,11 @@ def augment(wave: np.ndarray, config: AugmentConfig = None,
             seed: Optional[int] = None,
             noises: Optional[Sequence[np.ndarray]] = None,
             sample_rate: int = SAMPLE_RATE,
-            rate_now: Optional[float] = None) -> np.ndarray:
+            rate_now: Optional[float] = None,
+            clap: Optional[np.ndarray] = None) -> np.ndarray:
     """Apply the chain. Order matters: speed and room before the microphone,
     noise and clipping after it, which is the order the real signal path has.
+    ``noises`` and ``clap``, a room's, are used in place of made up ones.
     """
     config = config or AugmentConfig()
     rng = random.Random(seed)
@@ -569,8 +608,8 @@ def augment(wave: np.ndarray, config: AugmentConfig = None,
     if rng.random() < config.voice_prob:
         out = change_voice(out, rng, config.voice_shift)
     if rng.random() < config.reverb_prob:
-        out = reverb(out, rng, config.rt60, sample_rate,
-                     config.reverb_wet)
+        out = (in_room(out, clap, rng) if clap is not None else
+               reverb(out, rng, config.rt60, sample_rate, config.reverb_wet))
     if rng.random() < config.band_prob:
         out = band_limit(out, rng, config.band_hz, sample_rate)
     if rng.random() < config.silence_prob:

@@ -5,7 +5,7 @@
 
 For each single clip: its best few guesses at every frame, when each sound of
 the label was said, and how far what it heard is from the label. The small
-model is trained on the first, sounds are exchanged by the second, and clips
+model is trained on the first, passages are joined by the second, and clips
 whose label does not match their audio are dropped by the third.
 
 No audio is written. Stopped and started again, it carries on.
@@ -79,11 +79,11 @@ def write_part(folder: Path, rows: List[dict]) -> None:
 
 def listen(probs, labels: List[int], name: str) -> Optional[dict]:
     """``probs`` is ``[frames, vocab]``. None if the label cannot fit."""
-    import swaps
+    from ctc_align import align
     from verdict_distance import edits
 
     best, ids = probs.topk(GUESSES, -1)
-    at = swaps.align(probs.clamp_min(1e-9).log().numpy().astype("f8"), labels)
+    at = align(probs.clamp_min(1e-9).log().numpy().astype("f8"), labels)
     if at is None:
         return None
     top = ids[:, 0].tolist()

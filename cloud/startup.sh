@@ -273,6 +273,20 @@ if [ "$JOB" = student ]; then
       python -u train/teach.py --data "$STUDENT/data" --out "$STUDENT/teacher" \
         --teacher Haitam03/warsh-ctc-v2 --revision 98bcfa3c96 --subfolder last \
         --sources "$WORK/flac" --spans "$WORK/dataset/spans.jsonl"
+      # Real rooms and noises, for --places. Checked against the sum we were
+      # given, since they come from a place that is not ours.
+      SUM="$(meta places-sha256)"
+      if [ -n "$SUM" ] && [ ! -d "$WORK/places" ]; then
+        curl -fsSL --retry 5 -o "$WORK/rirs.zip" \
+          https://www.openslr.org/resources/28/rirs_noises.zip
+        echo "$SUM  $WORK/rirs.zip" | sha256sum -c -
+        rm -rf "$WORK/places.part"
+        python -c 'import sys, zipfile
+zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
+          "$WORK/rirs.zip" "$WORK/places.part"
+        mv "$WORK/places.part" "$WORK/places"
+        rm "$WORK/rirs.zip"
+      fi
       student --out "$STUDENT/full" $(meta then-args)
     fi
   fi
