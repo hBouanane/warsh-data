@@ -21,6 +21,12 @@ set -euo pipefail
 exec > >(tee -a /var/log/warsh-train.log) 2>&1
 echo "=== boot $(date -Is) ==="
 
+# In a new region the way out to the internet may be made after the machine.
+for _ in $(seq 60); do
+  curl -fsS -m 5 -o /dev/null https://github.com 2>/dev/null && break
+  sleep 5
+done
+
 WORK=/mnt/disks/work
 REPO=https://github.com/hBouanane/warsh-data.git
 LAB=https://github.com/hBouanane/warsh-lab.git

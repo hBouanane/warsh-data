@@ -79,3 +79,36 @@ def test_guesses_of_two_folders_are_read_together(tmp_path):
             "at": np.array([1], np.int16), "over": 0}])
     heard = Heard(tmp_path / "one", tmp_path / "two")
     assert "one" in heard and heard.guesses("two")[0].tolist() == [[1] * 6] * 4
+
+
+def test_a_file_cut_short_is_asked_for_again(tmp_path, monkeypatch):
+    import subprocess
+    from pathlib import Path
+
+    import hafs
+
+    asked = []
+
+    def run(command, input=None, **_):
+        if command[0] == "ffmpeg":
+            Path(command[-1]).write_bytes(b"flac")
+            return subprocess.CompletedProcess(command, 0)
+        said = ""
+        for line in input.splitlines():
+            if line.startswith("output"):
+                to = line.split('"')[1]
+                asked.append(Path(to).stem)
+                Path(to).write_bytes(b"mp3")
+                short = to.endswith("001002.mp3") and asked.count("001002") < 2
+                said += f"{28 if short else 0} {to}\n"
+        return subprocess.CompletedProcess(command, 0, stdout=said)
+
+    monkeypatch.setattr(hafs.subprocess, "run", run)
+    rows = [{"reciter": "hafs-husary", "surah": 1, "ayah": n}
+            for n in (1, 2, 3)]
+    hafs.download(rows, tmp_path, rest=0)
+    assert asked == ["001001", "001002", "001003", "001002"]
+    assert all((tmp_path / "hafs-husary" / f"00100{n}.flac").exists()
+               for n in (1, 2, 3))
+    hafs.download(rows, tmp_path, rest=0)          # and nothing twice
+    assert len(asked) == 4

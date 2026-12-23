@@ -24,6 +24,7 @@ import json
 import random
 import re
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
@@ -198,31 +199,73 @@ def choose_ayat(args) -> None:
           f"{sum(map(tilted, took))} words tilted in Warsh")
 
 
-def _fetch(row: dict, flac: Path) -> Optional[int]:
-    """The ayah as flac. How many milliseconds, or None if there is none."""
+def _place(row: dict, flac: Path) -> Path:
+    return (flac / row["reciter"]
+            / f"{row['surah']:03d}{row['ayah']:03d}.flac")
+
+
+def download(rows: List[dict], flac: Path, each: int = 50, tries: int = 4,
+             rest: float = 20.0) -> None:
+    """Fetch what is not there yet, one file after another.
+
+    Over one connection: the site stops answering who opens many at once.
+    """
+    left = [r for r in rows if not _place(r, flac).exists()]
+    for attempt in range(tries):
+        if attempt and left:
+            time.sleep(rest)
+        missed = []
+        for k in range(0, len(left), each):
+            some, asks = left[k:k + each], []
+            for row in some:
+                to = _place(row, flac)
+                to.parent.mkdir(parents=True, exist_ok=True)
+                asks.append(
+                    f'url = "https://everyayah.com/data/'
+                    f'{RECITERS[row["reciter"]][0]}/{to.stem}.mp3"\n'
+                    f'output = "{to.with_suffix(".mp3").as_posix()}"\n')
+            got = subprocess.run(
+                ["curl", "-sS", "-f", "--connect-timeout", "10", "-m", "60",
+                 "-w", "%{exitcode} %{filename_effective}\\n", "-K", "-"],
+                input="".join(asks), text=True, stdout=subprocess.PIPE)
+            whole = {line.split(" ", 1)[1] for line in got.stdout.splitlines()
+                     if line.startswith("0 ")}
+            came = [r for r in some if
+                    _place(r, flac).with_suffix(".mp3").as_posix() in whole]
+            with ThreadPoolExecutor(6) as pool:
+                fine = list(pool.map(lambda r: _convert(r, flac), came))
+            there = {id(r) for r, ok in zip(came, fine) if ok}
+            missed += [r for r in some if id(r) not in there]
+            print(f"downloaded {k + len(some) - len(missed)} of {len(left)}",
+                  flush=True)
+            if not came:          # not answering: leave it alone for a while
+                missed += left[k + each:]
+                break
+        left = missed
+    if left:
+        print(f"{len(left)} could not be downloaded", flush=True)
+
+
+def _convert(row: dict, flac: Path) -> bool:
+    to = _place(row, flac)
+    fresh, part = to.with_suffix(".mp3"), to.with_suffix(".part")
+    done = subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-nostdin", "-y", "-i", str(fresh),
+         "-ar", "16000", "-ac", "1", "-sample_fmt", "s16", "-f", "flac",
+         str(part)])
+    fresh.unlink()
+    if done.returncode:
+        return False
+    part.replace(to)
+    return True
+
+
+def _length(row: dict, flac: Path) -> Optional[int]:
+    """How many milliseconds, or None if it is not there."""
     import soundfile as sf
 
-    name = f"{row['surah']:03d}{row['ayah']:03d}"
-    to = flac / row["reciter"] / f"{name}.flac"
-    if not to.exists():
-        to.parent.mkdir(parents=True, exist_ok=True)
-        folder = RECITERS[row["reciter"]][0]
-        fresh = to.with_suffix(".mp3")
-        got = subprocess.run(
-            ["curl", "-fsS", "--retry", "4", "-m", "60", "-o", str(fresh),
-             f"https://everyayah.com/data/{folder}/{name}.mp3"])
-        if got.returncode:
-            return None
-        part = to.with_suffix(".part")
-        done = subprocess.run(
-            ["ffmpeg", "-loglevel", "error", "-nostdin", "-y", "-i",
-             str(fresh), "-ar", "16000", "-ac", "1", "-sample_fmt", "s16",
-             "-f", "flac", str(part)])
-        fresh.unlink()
-        if done.returncode:
-            return None
-        part.replace(to)
-    return round(sf.info(str(to)).frames / 16)
+    to = _place(row, flac)
+    return round(sf.info(str(to)).frames / 16) if to.exists() else None
 
 
 def make(args) -> None:
@@ -242,8 +285,8 @@ def make(args) -> None:
     rows = json.loads(Path(args.picked).read_text(encoding="utf-8"))
     vocab = Vocab(json.loads(Path(args.vocab).read_text(encoding="utf-8")))
     code = {t: i + 1 for i, t in enumerate(vocab.tokens)}
-    with ThreadPoolExecutor(6) as pool:
-        lasts = list(pool.map(lambda r: _fetch(r, flac), rows))
+    download(rows, flac)
+    lasts = [_length(r, flac) for r in rows]
     source = {k: v for k, v in (("revision", args.revision),
                                 ("subfolder", args.subfolder)) if v}
     ears = AutoFeatureExtractor.from_pretrained(args.teacher, **source)
