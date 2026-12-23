@@ -32,9 +32,10 @@ GUESSES = 6
 class Heard:
     """What the teacher wrote down, looked up by clip."""
 
-    def __init__(self, folder: Path) -> None:
+    def __init__(self, *folders: Path) -> None:
         self.parts, self.where = [], {}
-        for path in sorted(Path(folder).glob("part-*.npz")):
+        for path in (p for folder in folders
+                     for p in sorted(Path(folder).glob("part-*.npz"))):
             with np.load(path, allow_pickle=False) as z:
                 part = {k: z[k] for k in z.files}
             frame = np.concatenate([[0], np.cumsum(part["frames"])])

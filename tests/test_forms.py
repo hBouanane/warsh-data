@@ -119,3 +119,11 @@ def test_a_jumped_ayah_is_missing_and_the_rest_is_untouched(phonemizer, ref):
     for w, a in zip(judged, ayah):
         assert w["verdict"] == ("wrong" if a == "3" else "ok"), w
         assert bool(w["heard"]) == (a != "3")
+
+
+def test_the_night_has_its_doubled_lam(phonemizer):
+    for ref, want in (("92:1", "w a ll a j l i"), ("81:17", "w a ll a j l i"),
+                      ("2:273", "b i ll a j l i")):
+        said = [w["forms"]["join", "join"] for w in word_forms(phonemizer, ref)
+                if "ليْل" in w["text"]]
+        assert said == [want]

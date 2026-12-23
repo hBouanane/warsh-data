@@ -261,6 +261,23 @@ if [ "$JOB" = student ]; then
       --spans "$WORK/dataset/spans.jsonl" --resume --workers 8 \
       --push "$PUSH" --wandb warsh-student $@
   }
+  # Hafs's recitation of words Warsh says another way, for --also. Kept out
+  # of $WORK/flac, where the recordings are counted, and linked into it.
+  if [ "$(meta hafs)" = yes ]; then
+    python -u -W ignore train/hafs.py make --picked train/hafs_ayat.json \
+      --vocab "$STUDENT/data/vocab.json" --flac "$WORK/hafs/flac" \
+      --out "$WORK/hafs/clips" \
+      --teacher Haitam03/warsh-ctc-v2 --revision 98bcfa3c96 --subfolder last
+    for d in "$WORK"/hafs/flac/*; do ln -sfn "$d" "$WORK/flac/$(basename "$d")"; done
+  fi
+  # Which letters can be exchanged for which, for --swaps. No audio is made.
+  SWAPS="$(meta swaps-args)"
+  if [ -n "$SWAPS" ]; then
+    # shellcheck disable=SC2086
+    python -u -W ignore train/swaps.py --data "$STUDENT/data" \
+      --teacher "$STUDENT/teacher" --sources "$WORK/flac" \
+      --spans "$WORK/dataset/spans.jsonl" --workers 8 $SWAPS
+  fi
   # shellcheck disable=SC2046
   student --out "$STUDENT/run" $(meta student-args)
 

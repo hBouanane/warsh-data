@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from places import Places  # noqa: E402
 from reorder import Index, go_on, meet  # noqa: E402
+from swaps import Swaps  # noqa: E402
 from teach import Heard  # noqa: E402
 from tracking import Tracker  # noqa: E402
 from train_ctc import (MAX_GAP, Clip, ClipStore, LengthBucketSampler,  # noqa: E402
@@ -44,22 +45,36 @@ def read_spans(path) -> Dict[str, tuple]:
                 for r in map(json.loads, fh)}
 
 
+def first_clips(alone: Sequence[Clip], n: int) -> set:
+    """The clips a trial with ``--first n`` learns from."""
+    return {c.example_id for c in random.Random(0).sample(
+        list(alone), min(n, len(alone)))}
+
+
 class Lessons:
     """Clips with their labels and the teacher's guesses."""
 
     def __init__(self, clips: Sequence[Clip], store: ClipStore, vocab: Vocab,
                  heard: Heard, augment: bool = True, seed: int = 0,
                  reorder: float = 0.0, voices: bool = False,
-                 places=None) -> None:
+                 places=None, swaps=None, donors=None, swap: float = 0.0
+                 ) -> None:
         """``reorder`` is the share of clips that go on into another passage
         (reorder.py); ``voices`` makes some deeper and changes their tone;
-        ``places`` has real rooms and noises (places.py)."""
+        ``places`` has real rooms and noises (places.py); ``swap`` is the
+        share of all clips to change a letter of, as far as ``swaps``
+        (swaps.py) has enough that can be, and ``donors`` the clips the
+        letters come from, by name."""
         self.clips, self.store = list(clips), store
         self.vocab, self.heard = vocab, heard
         self.augment, self.seed = augment, seed
         self.epoch = 0
         self.reorder, self.voices = reorder, voices
         self.places = places
+        self.swaps, self.donors = swaps, donors or {}
+        can = sum(c.example_id in swaps.at for c in self.clips) if swaps else 0
+        # And each is still heard as it was, now and then.
+        self.swap = min(0.8, swap * len(self.clips) / can) if can else 0.0
         self.lenders = [c for c in self.clips if len(c.segment_ids) == 1
                         and c.example_id in heard] if reorder else []
         self.index = Index([(c.reciter_slug, c.phonemes.split())
@@ -170,6 +185,26 @@ class Lessons:
                      np.concatenate([p[a], p2[b]])))
         return None
 
+    def _swap(self, clip: Clip, wave: np.ndarray, said, rng: random.Random):
+        """``(wave, tokens, guesses)`` with one letter exchanged, or None."""
+        from swaps import follow, splice
+
+        tokens = clip.phonemes.split()
+        change = self.swaps.choose(clip.example_id, tokens, rng)
+        donor = change and self.donors.get(change["donor"])
+        tail = self.store.waveform(donor) if donor and said else None
+        if tail is None:
+            return None
+        made = splice(wave, tail, change)
+        if made is None:
+            return None
+        code = lambda t: self.vocab.encode(t)[0]
+        i, to = change["i"], change["to"]
+        said = follow(said, made, code(tokens[i]), code(to))
+        if said is None:
+            return None
+        return made.wave, tokens[:i] + [to] + tokens[i + 1:], said
+
     def __getitem__(self, n: int):
         clip = self.clips[n]
         rng = random.Random(f"{self.seed}/{self.epoch}/{n}")
@@ -182,6 +217,8 @@ class Lessons:
         said, made = self.said(clip, wave.size / RATE), None
         if self.index and rng.random() < self.reorder:
             made = self._go_on(clip, wave, rng)
+        elif self.swaps and rng.random() < self.swap:
+            made = self._swap(clip, wave, said, rng)
         if made:
             wave, tokens, said = made
         stretch, lead = 1.0, 0.0
@@ -420,6 +457,13 @@ def main(argv=None) -> int:
     parser.add_argument("--no-augment", action="store_true")
     parser.add_argument("--places", metavar="FOLDER",
                         help="real rooms and noises (openslr.org/28)")
+    parser.add_argument("--swaps", metavar="FILE",
+                        help="letters that can be exchanged, from swaps.py")
+    parser.add_argument("--swap", type=float, default=0.3,
+                        help="the share of all clips to change, if so many "
+                             "can be; half of them to the same letter")
+    parser.add_argument("--also", metavar="FOLDER",
+                        help="more clips to learn from, made by hafs.py")
     parser.add_argument("--first", type=int, default=0,
                         help="learn only from the clips teach.py --limit takes")
     parser.add_argument("--reorder", type=float, default=0.0,
@@ -452,7 +496,8 @@ def main(argv=None) -> int:
              else None)
     data, out = Path(args.data), Path(args.out)
     vocab = Vocab(json.loads((data / "vocab.json").read_text(encoding="utf-8")))
-    heard = Heard(Path(args.teacher))
+    also = Path(args.also) if args.also else None
+    heard = Heard(Path(args.teacher), *([also / "teacher"] if also else []))
     print(f"the teacher heard {len(heard.where):,} clips", flush=True)
 
     def usable(split):
@@ -465,19 +510,40 @@ def main(argv=None) -> int:
     if args.first:
         alone = [c for c in read_examples(data / f"{args.train_split}.jsonl")
                  if len(c.segment_ids) == 1]
-        taken = {c.example_id for c in random.Random(0).sample(
-            alone, min(args.first, len(alone)))}
+        taken = first_clips(alone, args.first)
         clips = [c for c in clips if taken.issuperset(c.segment_ids)]
     if args.limit:                 # of every reciter, not the first of them
         clips = random.Random(1).sample(clips, min(args.limit, len(clips)))
+    if also:                       # whole, whatever is taken of the rest
+        more = [c for c in read_examples(also / "clips.jsonl")
+                if c.example_id in heard]
+        print(f"and {len(more):,} clips of {also}", flush=True)
+        clips += more
     val = [c for c in usable("val") if len(c.segment_ids) == 1]
     random.Random(0).shuffle(val)
+    spans = {**read_spans(args.spans),
+             **(read_spans(also / "spans.jsonl") if also else {})}
     store = lambda: ClipStore(args.repo, args.local, sources=args.sources,
-                              spans=read_spans(args.spans))
+                              spans=spans)
+    swaps, donors = None, {}
+    if args.swaps:
+        swaps = Swaps(args.swaps)
+        names = swaps.donors()
+        donors = {c.example_id: c for c in
+                  read_examples(data / f"{args.train_split}.jsonl")
+                  if c.example_id in names}
+        print(f"{len(swaps):,} letters to exchange in {len(swaps.at):,} "
+              "clips", flush=True)
     lessons = Lessons(clips, store(), vocab, heard,
+                      swaps=swaps, donors=donors, swap=args.swap,
                       augment=not args.no_augment, reorder=args.reorder,
                       voices=args.voices,
                       places=Places(args.places) if args.places else None)
+    if swaps:
+        can = sum(c.example_id in swaps.at for c in clips)
+        print(f"{can:,} of the clips can be changed, {lessons.swap:.0%} of "
+              f"them each pass: {can * lessons.swap / len(clips):.1%} of all, "
+              "half with a wrong letter", flush=True)
     plain = Lessons(val[:args.eval_clips], store(), vocab, heard,
                     augment=False)
     print(f"{len(clips):,} clips ({sum(c.seconds for c in clips) / 3600:.0f} h)"

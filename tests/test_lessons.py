@@ -105,3 +105,8 @@ def test_the_spelt_yaa_goes_only_where_it_is_spelling():
     assert respell("l a ʕ l a j ll a ð i:", 87) == "l a ʕ l a ll a ð i:"
     assert respell("ʕ a l a j ll", 87) == "ʕ a l a j ll"
     assert respell("l a ʕ l a j ll a", 2) == "l a ʕ l a j ll a"
+
+
+def test_the_night_is_respelt_wherever_it_comes():
+    assert respell("w a l j l i ʔ i ð a:", 81) == "w a ll a j l i ʔ i ð a:"
+    assert respell("m i n a ll a j l i", 2) == "m i n a ll a j l i"

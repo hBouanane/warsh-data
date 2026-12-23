@@ -22,10 +22,21 @@ phonemised whole with stops placed at random.
 from __future__ import annotations
 
 import collections
+import re
 from typing import Dict, List, Sequence, Tuple
 
 Form = Tuple[str, str]
 JOIN, START, STOP = "join", "start", "stop"
+
+
+def mend(phonemes: str) -> str:
+    """``wa-llayli`` where the phonemiser has ``waljli``.
+
+    Warsh's text writes the word with one lam and no shadda, and joined to
+    ``wa`` or ``bi`` it is read letter by letter: 14 words, and the only ones
+    in the Qur'an with three consonants in a row but the names of letters.
+    """
+    return re.sub(r"(?<!\S)([ai]) l j l(?!\S)", r"\1 ll a j l", phonemes)
 
 
 def _analyse(phonemizer, ref: str, stops: Sequence[str] = ()):
@@ -33,7 +44,7 @@ def _analyse(phonemizer, ref: str, stops: Sequence[str] = ()):
     by_word = collections.defaultdict(list)
     for sound in result.sounds:
         by_word[sound.word_id.value].append(sound.token)
-    return [(w.ref, w.text, " ".join(by_word[w.id.value]))
+    return [(w.ref, w.text, mend(" ".join(by_word[w.id.value])))
             for w in result.words]
 
 

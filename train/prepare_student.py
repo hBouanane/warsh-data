@@ -26,12 +26,15 @@ import json
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from forms import mend
+
 SPELT = [("l a ʕ l a j ll", "l a ʕ l a ll", {87}),
          ("l a ʃ q a j ll", "l a ʃ q a ll", {87, 92}),
          ("l a t q a j ll", "l a t q a ll", {92})]
 
 
 def respell(phonemes: str, surah: Optional[int]) -> str:
+    phonemes = mend(phonemes)
     for wrong, right, where in SPELT:
         if surah in where:
             phonemes = phonemes.replace(wrong, right)
