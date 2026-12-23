@@ -245,7 +245,10 @@ if [ "$JOB" = student ]; then
   # Zipformer's fused kernels, if they give here what its own code gives.
   if (cd train/zipformer_icefall && python -W ignore check_fast_kernels.py) \
        > "$STUDENT/kernels.log" 2>&1; then
-    export ZIPFORMER_FAST_KERNELS=1
+    # Not channels_last, the fifth: it moves the input's convolution to cuDNN,
+    # which takes 3.1 s to prepare for each length of batch it has not met,
+    # against 23 ms to do the work without it. Here most lengths are new.
+    export ZIPFORMER_FAST_KERNELS=balancer,softmax,actlin,swoosh
     echo "fast kernels: checked, on"
   else
     echo "fast kernels: off; $(tail -1 "$STUDENT/kernels.log")"
