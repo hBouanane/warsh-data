@@ -301,7 +301,9 @@ def test_out_of_memory_guidance_names_the_flags_to_change(tmp_path):
     traceback alone does not."""
     import inspect
 
-    source = inspect.getsource(train_ctc.main)
+    from ctc import trainer
+
+    source = inspect.getsource(trainer)
     assert "OutOfMemoryError" in source, "OOM must be caught, not fatal"
     assert "--batch-size" in source and "--grad-checkpointing" in source, (
         "the error should name the flags that fix it")
@@ -341,7 +343,9 @@ def test_the_grad_scaler_follows_the_dtype():
     costs skipped steps."""
     import inspect
 
-    source = inspect.getsource(train_ctc.main)
+    from ctc import trainer
+
+    source = inspect.getsource(trainer)
     assert "enabled=amp_dtype is torch.float16" in source
 
 
@@ -1017,3 +1021,29 @@ def test_a_freshly_reinitialised_head_trips_it_on_everything():
     assert (heard - label_len > 8).all(), (
         "a random head should look like it hears far more than the label; "
         "if this stops being true, --detect-from may no longer be needed")
+
+
+def test_a_broken_recording_falls_back_to_the_stored_clips(tmp_path, capsys):
+    """One truncated file used to end the run with a NameError, raised by the
+    very line that reports it."""
+    (tmp_path / "someone").mkdir()
+    (tmp_path / "someone" / "001.flac").write_bytes(b"not audio")
+    store = train_ctc.ClipStore("repo", sources=tmp_path,
+                                spans={"a": (0, 1000)})
+    clip = train_ctc.Clip("a", ["a"], "someone/001", "someone", 1.0, "x")
+    assert store.from_source(clip) is None
+    assert store.from_source(clip) is None
+    assert capsys.readouterr().out.count("using the stored clips") == 1
+
+
+def test_the_last_doubtful_clips_are_written_too(tmp_path):
+    from ctc.trainer import Suspects
+
+    suspects = Suspects(tmp_path / "out" / "suspects.jsonl")
+    assert suspects.flush() == 0 and not suspects.path.exists()
+    suspects.add("a", 1, 5)
+    assert suspects.flush() == 1
+    suspects.add("b", 2, 6)
+    assert suspects.flush() == 1
+    rows = [json.loads(x) for x in suspects.path.read_text().splitlines()]
+    assert [r["id"] for r in rows] == ["a", "b"]

@@ -7,6 +7,9 @@ A CTC phoneme recogniser for Warsh recitation, as the first half of an
 error detector: the model writes down what was *said*, the reference says what
 *should* have been said, and the difference is the mistake.
 
+The large model starts from `train_ctc.py`; its code is in `ctc/`, a file to each
+part, listed in `ctc/__init__.py`. The phone model starts from `train_student.py`.
+
 ## Why CTC
 
 A transducer or an encoder-decoder has a decoder, and a decoder is a language

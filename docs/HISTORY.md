@@ -83,6 +83,18 @@ letters one by one. The app has a port in Dart, with its own later rules.
 
 `train/again.py`: going back is not a mistake; the last reading counts.
 
+## 30 December: the training code in parts
+
+- `train/train_ctc.py` was 2,225 lines in one file. It is now `train/ctc/`, a
+  file to each part, and the same command starts it.
+- Checked by training a tiny model with the old code and the new: the same
+  weights, bit for bit, on the processor, on the card, and after resuming.
+- Two faults put right: a broken recording ended the run instead of falling
+  back to the stored clips, and the last doubtful clips of a run were not
+  written down.
+- It stays in this repository. Training uses the labels and the changes to the
+  sound from `src/warshdata`, so two repositories would have to change together.
+
 ## Tried and left
 
 | idea | why |
