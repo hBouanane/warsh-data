@@ -85,7 +85,9 @@ def test_the_kept_prompts_ask_for_real_and_different_ayat():
         pytest.skip("no prompts made on this machine")
     prompts = json.loads(path.read_text(encoding="utf-8"))
     assert len({d["id"] for d in prompts}) == len(prompts)
-    assert len({d["ref"] for d in prompts}) == len(prompts)
+    # The pairs ask for one ayah twice on purpose: read right, then wrong.
+    single = [d for d in prompts if "/pair-" not in d["id"]]
+    assert len({d["ref"] for d in single}) == len(single)
     for d in prompts:
         refs = {w["ref"]: w["text"] for w in d["words"]}
         for op in d["ops"]:

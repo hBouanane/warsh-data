@@ -33,6 +33,8 @@ from compare_models import (Reader, compare,  # noqa: E402
                             second_opinion)
 import beginner  # noqa: E402
 import drills  # noqa: E402
+import judge  # noqa: E402
+import whole  # noqa: E402
 from forms import word_forms  # noqa: E402
 from stream import Session, pcm16_to_float
 from verdict import fold, judge_words, summarise
@@ -327,6 +329,68 @@ def listen_drill(blob: bytes, drill_id: str) -> dict:
         judge_words, lambda a, b: fold(a) == fold(b))}
 
 
+def check_whole(blob: bytes, ref: str) -> dict:
+    """Each word judged whole, by the big model and by the last small one."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "take.webm"
+        path.write_bytes(blob)
+        wave = read_audio(path)
+    STATE["last_wave"] = wave
+    words, seconds = expected_for(ref), wave.size / 16000
+    reader = STATE["readers"][0]
+    run = lambda piece: reader._run(reader.model, piece)[0]
+    heard = {"big": (reader.name, STATE["vocab"].tokens,
+                     beginner.read_long(run, wave).clamp_min(1e-11).log()
+                     .numpy())}
+    for small in STATE["small"][-1:]:
+        heard["small"] = small.name, small.vocab, small.log_probs(wave)
+    models = []
+    for kind, (name, tokens, probs) in heard.items():
+        judged, _ = whole.judge(probs, words, tokens, frame=seconds / len(
+            probs) if kind == "big" else 0.04)
+        models.append(whole.shown(name, kind, judged))
+    return {"seconds": round(seconds, 1), "models": models}
+
+
+def judge_state() -> dict:
+    if "judge" not in STATE:
+        STATE["judge"] = judge.prompts(expected_for)
+    notes = drills.Notes(STATE["judged"]).load()
+    done = {n.get("drill") for n in notes.values()}
+    return {"prompts": [{**p, "done": p["id"] in done}
+                        for p in STATE["judge"]],
+            "table": judge.table(STATE["judge"], notes)}
+
+
+def _judged(prompt_id: str) -> dict:
+    return next(p for p in judge_state()["prompts"] if p["id"] == prompt_id)
+
+
+def listen_judge(blob: bytes, prompt_id: str) -> dict:
+    prompt = _judged(prompt_id)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "take.webm"
+        path.write_bytes(blob)
+        wave = read_audio(path)
+    heard = {"big, step 6000": STATE["readers"][0].read(wave)["heard"]}
+    heard.update((m.name, m.read(wave)) for m in STATE["small"])
+    words = expected_for(prompt["ref"])
+    return {"reference": judge.reference(prompt, words),
+            "heard": {name: judge.wrote(prompt, words, h, judge_words)
+                      for name, h in heard.items()}}
+
+
+def keep_judge(blob: bytes, prompt_id: str, true: dict, heard: dict) -> dict:
+    prompt = _judged(prompt_id)
+    row = keep(blob, f"{prompt['ref']}-{prompt['ref']}",
+               "wrong-letter" if prompt["wrong"] else "none", prompt_id,
+               STATE["judged"])
+    drills.Notes(STATE["judged"]).save(row["id"], {
+        "ops": prompt["ops"], "confirmed": True, "drill": prompt_id,
+        "true": true, "heard": heard})
+    return {"ok": True, "table": judge_state()["table"]}
+
+
 def keep_drill(blob: bytes, drill_id: str) -> dict:
     drill = _drill(drill_id)
     kind = {"none": "none", "letter": "wrong-letter",
@@ -420,10 +484,15 @@ def _handler():
         def do_GET(self):
             url = urlparse(self.path)
             pages = {"/record": drills.RECORD_PAGE,
-                     "/annotate": drills.ANNOTATE_PAGE}
+                     "/annotate": drills.ANNOTATE_PAGE,
+                     "/judge": judge.PAGE,
+                     "/whole": whole.PAGE}
             if url.path in pages:
                 self._send(200, pages[url.path].encode("utf-8"),
                            "text/html; charset=utf-8")
+                return
+            if url.path == "/api/judge":
+                self._try(judge_state)
                 return
             if url.path == "/api/drills":
                 self._try(lambda: {"drills": drill_list()})
@@ -506,6 +575,28 @@ def _handler():
 
         def do_POST(self):
             url = urlparse(self.path)
+            if url.path in ("/api/judge/listen", "/api/judge/save"):
+                q = parse_qs(url.query)
+                body = self.rfile.read(
+                    int(self.headers.get("Content-Length") or 0))
+                if not body:
+                    self._json({"error": "no audio"})
+                elif url.path.endswith("listen"):
+                    with lock:
+                        self._try(lambda: listen_judge(body, q["id"][0]))
+                else:
+                    self._try(lambda: keep_judge(
+                        body, q["id"][0], json.loads(q["true"][0]),
+                        json.loads(q["heard"][0])))
+                return
+            if url.path == "/api/whole":
+                ref = (parse_qs(url.query).get("ref") or [""])[0]
+                body = self.rfile.read(
+                    int(self.headers.get("Content-Length") or 0))
+                with lock:
+                    self._try(lambda: check_whole(body, ref) if body
+                              else {"error": "no audio"})
+                return
             if url.path == "/api/right":
                 query = parse_qs(url.query)
                 body = self.rfile.read(
@@ -730,7 +821,8 @@ PAGE = r"""<!doctype html>
 </style></head><body>
 <h1>Warsh check</h1>
 <p class="hint"><a href="/annotate">mark my recordings</a> &middot;
- <a href="/record">read mistakes</a></p>
+ <a href="/record">read mistakes</a>
+ &middot; <a href="/judge">true or false</a></p>
 <p class="lede">Recite, and see what the model heard. Two verdicts: every rule,
 and letters only. A flag that survives the tolerant reading is worth your
 attention &mdash; one that does not is the model holding you to a professional
@@ -1209,6 +1301,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         help="more checkpoints, for the 'all models' button")
     parser.add_argument("--errorset", default="out/errorset",
                         help="where kept recordings and their annotations go")
+    parser.add_argument("--small", nargs="*", default=[], metavar="FOLDER",
+                        help="phone models, for the true or false page")
+    parser.add_argument("--judged", default="out/judged",
+                        help="where the true or false page keeps its takes")
     args = parser.parse_args(argv)
 
     import torch
@@ -1222,7 +1318,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     STATE["readers"] = [Reader(args.model, (model, vocab, extractor))] + [
         Reader(source) for source in args.compare]
     STATE.update(model=model, vocab=vocab, extractor=extractor, device=device,
-                 errorset=args.errorset)
+                 errorset=args.errorset, judged=args.judged,
+                 small=[judge.Small(f) for f in args.small])
     print(f"{len(vocab)} symbols, device {device}")
     print("")
     print(f"  http://127.0.0.1:{args.port}")

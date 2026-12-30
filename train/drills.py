@@ -323,7 +323,8 @@ _HEAD = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
  a { color: #3b82f6; } .err { color: var(--bad); }
 </style></head><body>
 <p class="dim"><a href="/">check</a> &middot; <a href="/annotate">mark my recordings</a>
- &middot; <a href="/record">read mistakes</a></p>
+ &middot; <a href="/record">read mistakes</a>
+ &middot; <a href="/judge">true or false</a></p>
 <script>
 const $ = (i) => document.getElementById(i);
 const esc = (t) => String(t == null ? '' : t).replace(/&/g,'&amp;')
