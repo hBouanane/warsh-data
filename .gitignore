@@ -3,6 +3,12 @@ __pycache__/
 *.egg-info/
 .venv/
 venv/
+# Keys and one person's settings. Never commit these.
+wandb.key
+*.key
+args.txt
+.env
+
 /out/
 /audio/
 /segments/
