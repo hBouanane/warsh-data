@@ -12,4 +12,5 @@ place. Copy a card to the repository named in its row as `README.md`.
 | `warsh-segments-v3.md` | dataset `Haitam03/warsh-segments-v3` | not uploaded |
 | `warsh-phonemes-v3.md` | dataset `Haitam03/warsh-phonemes-v3` | not uploaded |
 | `whisper-warsh-small.md` | model `Haitam03/whisper-warsh-small` | uploaded 30 December 2026 |
-| `superseded.md` | `warsh-phonemes`, `warsh-phonemes-v2`, `warsh-segments` | text to put at the top of each |
+| `warsh-segments.md` | dataset `Haitam03/warsh-segments` | uploaded 30 December 2026, under the block at the top of the page that describes the files |
+| `superseded.md` | `warsh-phonemes`, `warsh-phonemes-v2` | text to put at the top of each |
