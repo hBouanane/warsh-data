@@ -51,7 +51,10 @@ if [ "$JOB" = student ]; then
   # checkpoints are on the Hub and on the disk, which stopping keeps. So it
   # goes off when the job ends however it ends, setup included, after long
   # enough to log in and stop that (`sudo shutdown -c`).
-  trap 'echo "=== student job ended ($?) $(date -Is); off in 15 min ==="; shutdown -h +15' EXIT
+  # After a failure it waits longer: a card given back may not be had again.
+  trap 'CODE=$?; WAIT=$([ $CODE = 0 ] && echo 15 || echo 120)
+        echo "=== student job ended ($CODE) $(date -Is); off in $WAIT min ==="
+        shutdown -h +$WAIT' EXIT
   # And if it hangs instead of ending.
   MAX_HOURS="$(meta max-hours)"
   shutdown -h "+$(( ${MAX_HOURS:-24} * 60 ))"

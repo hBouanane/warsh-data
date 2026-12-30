@@ -77,6 +77,37 @@ class Features(nn.Module):
         return ((power @ self.filters).clamp_min(1e-8).log() + 6.0) / 4.0
 
 
+class KaldiFeatures(Features):
+    """What models trained with icefall expect, for starting from one: the
+    log mels of kaldi, up to 7600 Hz, of sound between -1 and 1.
+
+    Kaldi centres its frames. These end where ours do, 7.5 ms sooner, so that
+    nothing is waited for; the model cannot tell.
+    """
+
+    def __init__(self) -> None:
+        nn.Module.__init__(self)
+        mel = lambda f: 1127.0 * np.log1p(np.asarray(f) / 700.0)
+        edges = np.linspace(mel(20.0), mel(RATE / 2 - 400), MELS + 2)
+        bins = mel(np.arange(257) * RATE / 512)[:, None]
+        up = (bins - edges[None, :-2]) / (edges[1:-1] - edges[:-2])
+        down = (edges[None, 2:] - bins) / (edges[2:] - edges[1:-1])
+        self.register_buffer("filters", torch.tensor(
+            np.maximum(0, np.minimum(up, down)), dtype=torch.float32),
+            persistent=False)
+        self.register_buffer("window", torch.hann_window(
+            WINDOW, periodic=False) ** 0.85, persistent=False)
+
+    def forward(self, wave: torch.Tensor, first: bool = True) -> torch.Tensor:
+        if first:
+            wave = F.pad(wave, (WINDOW - HOP, 0))
+        x = wave.unfold(-1, WINDOW, HOP)
+        x = x - x.mean(-1, keepdim=True)
+        x = torch.cat([x[..., :1] * 0.03, x[..., 1:] - 0.97 * x[..., :-1]], -1)
+        power = torch.fft.rfft(x * self.window, n=512).abs().square()
+        return (power @ self.filters).clamp_min(1.1920929e-07).log()
+
+
 class Attention(nn.Module):
     def __init__(self, c: Config) -> None:
         super().__init__()
@@ -278,6 +309,26 @@ def teach(logits: torch.Tensor, target: torch.Tensor, lengths: torch.Tensor,
     """
     if not bool(has.any()):
         return logits.sum() * 0.0
+    return _costs(logits, target, lengths, has, late, tau, quiet
+                  ).min(0).values.mean() * tau * tau
+
+
+def teach_together(pairs, lengths: torch.Tensor, has: torch.Tensor,
+                   late: int = 5, tau: float = 2.0, quiet: float = 0.05
+                   ) -> List[torch.Tensor]:
+    """``teach`` for several ``(logits, target)``, all late by the same: what
+    two layers say of one sound has to be said at one time."""
+    if not bool(has.any()):
+        return [logits.sum() * 0.0 for logits, _ in pairs]
+    costs = torch.stack([_costs(a, b, lengths, has, late, tau, quiet)
+                         for a, b in pairs])
+    best = costs.sum(0).argmin(0)
+    at = torch.arange(costs.size(2), device=costs.device)
+    return [c[best, at].mean() * tau * tau for c in costs]
+
+
+def _costs(logits, target, lengths, has, late, tau, quiet) -> torch.Tensor:
+    """``[delays, clips]``."""
     logits, target, lengths = logits[has].float(), target[has], lengths[has]
     said = F.log_softmax(logits / tau, -1)
     soft = target.clamp_min(1e-6) ** (1.0 / tau)
@@ -286,6 +337,7 @@ def teach(logits: torch.Tensor, target: torch.Tensor, lengths: torch.Tensor,
     sound = (target[..., 0] < 0.95).float()
     beside = F.max_pool1d(sound[:, None], 3, 1, 1)[:, 0]
     weight = beside + (1 - beside) * quiet
+    weight = weight * (target.sum(-1) > 0.5)     # nothing is taught there
     t = logits.size(1)
     at = torch.arange(t, device=logits.device)[None]
     costs = []
@@ -293,7 +345,7 @@ def teach(logits: torch.Tensor, target: torch.Tensor, lengths: torch.Tensor,
         kl = entropy[:, :t - d] - (soft[:, :t - d] * said[:, d:]).sum(-1)
         w = weight[:, :t - d] * (at[:, :t - d] < lengths[:, None] - d)
         costs.append((kl * w).sum(1) / w.sum(1).clamp_min(1e-6))
-    return torch.stack(costs).min(0).values.mean() * tau * tau
+    return torch.stack(costs)
 
 
 def ctc(logits, labels, lengths, sizes) -> torch.Tensor:

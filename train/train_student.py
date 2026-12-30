@@ -27,6 +27,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from places import Places  # noqa: E402
 from reorder import Index, go_on, meet  # noqa: E402
+from simple import (TAGS, hafs_merger, hafs_tagger, letters as bare,  # noqa: E402
+                    merger, simple, tagger, vocabulary)  # noqa: E402
 from swaps import Swaps  # noqa: E402
 from teach import Heard  # noqa: E402
 from tracking import Tracker  # noqa: E402
@@ -57,18 +59,23 @@ class Lessons:
     def __init__(self, clips: Sequence[Clip], store: ClipStore, vocab: Vocab,
                  heard: Heard, augment: bool = True, seed: int = 0,
                  reorder: float = 0.0, voices: bool = False,
-                 places=None, swaps=None, donors=None, swap: float = 0.0
-                 ) -> None:
+                 places=None, swaps=None, donors=None, swap: float = 0.0,
+                 ordinary=(), checked=(), passed=None) -> None:
         """``reorder`` is the share of clips that go on into another passage
         (reorder.py); ``voices`` makes some deeper and changes their tone;
         ``places`` has real rooms and noises (places.py); ``swap`` is the
         share of all clips to change a letter of, as far as ``swaps``
         (swaps.py) has enough that can be, and ``donors`` the clips the
-        letters come from, by name."""
+        letters come from, by name; ``ordinary`` the names of clips by
+        ordinary people, who teach the simple sounds only; ``checked`` those
+        of them that said their label, the others teaching by the teacher's
+        guesses alone, but for the seconds in ``passed`` (ordinary.py)."""
         self.clips, self.store = list(clips), store
         self.vocab, self.heard = vocab, heard
         self.augment, self.seed = augment, seed
-        self.epoch = 0
+        self.epoch, self.ordinary = 0, frozenset(ordinary)
+        self.checked = frozenset(checked)
+        self.passed = passed or {}
         self.reorder, self.voices = reorder, voices
         self.places = places
         self.swaps, self.donors = swaps, donors or {}
@@ -76,6 +83,7 @@ class Lessons:
         # And each is still heard as it was, now and then.
         self.swap = min(0.8, swap * len(self.clips) / can) if can else 0.0
         self.lenders = [c for c in self.clips if len(c.segment_ids) == 1
+                        and c.example_id not in self.ordinary
                         and c.example_id in heard] if reorder else []
         self.index = Index([(c.reciter_slug, c.phonemes.split())
                             for c in self.lenders]) if reorder else None
@@ -215,7 +223,10 @@ class Lessons:
             return None
         tokens = clip.phonemes.split()
         said, made = self.said(clip, wave.size / RATE), None
-        if self.index and rng.random() < self.reorder:
+        ordinary = clip.example_id in self.ordinary
+        if ordinary:
+            pass
+        elif self.index and rng.random() < self.reorder:
             made = self._go_on(clip, wave, rng)
         elif self.swaps and rng.random() < self.swap:
             made = self._swap(clip, wave, said, rng)
@@ -233,10 +244,18 @@ class Lessons:
         wave = np.concatenate([wave, noise.standard_normal(tail).astype(
             np.float32) * SILENCE_FLOOR])
         frames = int(math.ceil(wave.size / FRAME))
+        if (clip.example_id in self.checked
+                and self.heard.over(clip.example_id)):
+            said = None              # the teacher misheard what the text says
+        laid = self._lay(said, lead, stretch, frames)
+        for a, b in self.passed.get(clip.example_id, ()) if said else ():
+            a, b = ((lead + t * stretch) * RATE / FRAME for t in (a, b))
+            laid[int(a):int(b) + 1] = 0
         return {"wave": wave, "labels": self.vocab.encode(" ".join(tokens)),
                 "tokens": tokens, "id": clip.example_id,
-                "moved": bool(made),
-                "teacher": self._lay(said, lead, stretch, frames)}
+                "moved": bool(made), "ordinary": ordinary,
+                "known": not ordinary or clip.example_id in self.checked,
+                "teacher": laid}
 
     def _spoil(self, wave, rng):
         """The usual augmentation, keeping track of where things went."""
@@ -309,7 +328,18 @@ def together(batch):
             "sizes": torch.tensor([len(b["labels"]) for b in batch]),
             "target": target,
             "has": torch.tensor([b["teacher"] is not None for b in batch]),
+            "ordinary": torch.tensor([b["ordinary"] for b in batch]),
+            "known": torch.tensor([b["known"] for b in batch]),
             "tokens": [b["tokens"] for b in batch]}
+
+
+def labels_in(tokens: Sequence[Sequence[str]], codes: Dict[str, int], to):
+    """``(labels, sizes)`` of the batch, by ``simple`` or ``letters``."""
+    import torch
+
+    rows = [torch.tensor([codes[t] for t in to(ts)]) for ts in tokens]
+    return (torch.nn.utils.rnn.pad_sequence(rows, batch_first=True),
+            torch.tensor([len(r) for r in rows]))
 
 
 # ------------------------------------------------------------------ scoring
@@ -347,25 +377,39 @@ def write_down(logits, frames, vocab: Vocab) -> List[List[str]]:
     return out
 
 
-def evaluate(model, loader, vocab, device, dtype=None) -> Dict[str, float]:
+def evaluate(model, loader, vocab, device, dtype=None, plain=None,
+             to=simple, full=True) -> Dict[str, float]:
+    """``plain``: the sounds of the second last layer, when there is one, and
+    ``to`` what makes them of a label; ``full``: the first writes sounds."""
     import torch
 
     model.eval()
-    wrong = total = 0
+    wrong = total = off = of = 0
     with torch.no_grad():
         for batch in loader:
             if batch is None:
                 continue
             samples = batch["samples"].to(device)
             with torch.autocast(device, dtype=dtype, enabled=dtype is not None):
-                logits = model(batch["waves"].to(device), samples)
+                logits = model(batch["waves"].to(device), samples,
+                               **({"both": True} if plain else {}))
+            if plain:
+                logits, letters = logits
+                for want, got in zip(batch["tokens"], write_down(
+                        letters.cpu(), model.frames(batch["samples"]),
+                        plain)):
+                    off += edits(to(want), got)
+                    of += len(to(want))
+            if not full:
+                continue
             said = write_down(logits.cpu(), model.frames(batch["samples"]),
                               vocab)
             for want, got in zip(batch["tokens"], said):
                 wrong += edits(want, got)
                 total += len(want)
     model.train()
-    return {"per": wrong / max(total, 1)}
+    return {**({"per": wrong / max(total, 1)} if full else {}),
+            **({"letters": off / max(of, 1)} if plain else {})}
 
 
 # ----------------------------------------------------------------- training
@@ -466,12 +510,23 @@ def main(argv=None) -> int:
                         help="how often each of --also is heard in a pass")
     parser.add_argument("--also", metavar="FOLDER",
                         help="more clips to learn from, made by hafs.py")
+    parser.add_argument("--heads", choices=("small-full", "letters-rules"),
+                        help="zipformer: two last layers, and what they write "
+                             "(simple.py)")
+    parser.add_argument("--ordinary", metavar="FOLDER",
+                        help="clips by ordinary people, laid out as --also; "
+                             "they teach the simple sounds only")
+    parser.add_argument("--ordinary-times", type=int, default=1)
     parser.add_argument("--first", type=int, default=0,
                         help="learn only from the clips teach.py --limit takes")
     parser.add_argument("--reorder", type=float, default=0.0,
                         help="share of clips that go on into another passage")
     parser.add_argument("--voices", action="store_true",
                         help="deeper voices and other tones as well")
+    parser.add_argument("--start", metavar="MODEL.PT",
+                        help="zipformer: begin with the ears of this icefall "
+                             "model; --lr is then theirs, and the new last "
+                             "layer learns at the usual rate")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--wandb")
     parser.add_argument("--run-name")
@@ -479,10 +534,14 @@ def main(argv=None) -> int:
     parser.add_argument("--push-into", default="",
                         help="folder of that repo, such as trial/")
     args = parser.parse_args(argv)
+    if args.heads and args.model != "zipformer":
+        parser.error("--heads is for the zipformer")
+    if args.ordinary and not args.heads:
+        parser.error("--ordinary needs --heads")
 
     import torch
 
-    from student import Config, Student, ctc, teach
+    from student import Config, Student, ctc, teach, teach_together
 
     zipformer = args.model == "zipformer"
     # PyTorch's own convolutions, for either model. cuDNN prepares itself anew
@@ -499,7 +558,9 @@ def main(argv=None) -> int:
     data, out = Path(args.data), Path(args.out)
     vocab = Vocab(json.loads((data / "vocab.json").read_text(encoding="utf-8")))
     also = Path(args.also) if args.also else None
-    heard = Heard(Path(args.teacher), *([also / "teacher"] if also else []))
+    folk = Path(args.ordinary) if args.ordinary else None
+    extra = [f for f in (also, folk) if f]
+    heard = Heard(Path(args.teacher), *(f / "teacher" for f in extra))
     print(f"the teacher heard {len(heard.where):,} clips", flush=True)
 
     def usable(split):
@@ -521,10 +582,25 @@ def main(argv=None) -> int:
                 if c.example_id in heard]
         print(f"and {len(more):,} clips of {also}", flush=True)
         clips += more * args.also_times
+    ordinary, checked, passed = set(), set(), {}
+    if folk:
+        more = [c for c in read_examples(folk / "clips.jsonl")
+                if c.example_id in heard]
+        ordinary = {c.example_id for c in more}
+        with (folk / "clips.jsonl").open(encoding="utf-8") as fh:
+            for x in map(json.loads, fh):
+                if x["by"] == "label":
+                    checked.add(x["example_id"])
+                else:
+                    passed[x["example_id"]] = x["pass"]
+        print(f"and {len(more):,} clips of ordinary people "
+              f"({sum(c.seconds for c in more) / 3600:.0f} h)", flush=True)
+        clips += more * args.ordinary_times
     val = [c for c in usable("val") if len(c.segment_ids) == 1]
     random.Random(0).shuffle(val)
-    spans = {**read_spans(args.spans),
-             **(read_spans(also / "spans.jsonl") if also else {})}
+    spans = read_spans(args.spans)
+    for f in extra:
+        spans.update(read_spans(f / "spans.jsonl"))
     store = lambda: ClipStore(args.repo, args.local, sources=args.sources,
                               spans=spans)
     swaps, donors = None, {}
@@ -539,7 +615,8 @@ def main(argv=None) -> int:
     lessons = Lessons(clips, store(), vocab, heard,
                       swaps=swaps, donors=donors, swap=args.swap,
                       augment=not args.no_augment, reorder=args.reorder,
-                      voices=args.voices,
+                      voices=args.voices, ordinary=ordinary,
+                      checked=checked, passed=passed,
                       places=Places(args.places) if args.places else None)
     if swaps:
         can = sum(c.example_id in swaps.at for c in clips)
@@ -548,6 +625,10 @@ def main(argv=None) -> int:
               "half with a wrong letter", flush=True)
     plain = Lessons(val[:args.eval_clips], store(), vocab, heard,
                     augment=False)
+    folks = [c for c in read_examples(folk / "held.jsonl")
+             if c.example_id in heard] if folk else []
+    folks = Lessons(folks[:args.eval_clips], store(), vocab, heard,
+                    augment=False) if folks else None
     print(f"{len(clips):,} clips ({sum(c.seconds for c in clips) / 3600:.0f} h)"
           f"; {len(val):,} to score on",
           flush=True)
@@ -561,15 +642,38 @@ def main(argv=None) -> int:
             num_workers=args.workers, worker_init_fn=worker_init,
             pin_memory=device == "cuda")
 
-    average = eden = None
+    average = eden = plain_vocab = None
+    if args.heads:
+        apart = args.heads == "letters-rules"
+        to = bare if apart else simple
+        plain_vocab = Vocab(vocabulary(vocab.tokens, to))
+        codes = {t: i + 1 for i, t in enumerate(plain_vocab.tokens)}
+        put_in = lambda m: torch.from_numpy(m).to(device)
+        # What the teacher thinks, in the sounds of the second layer, and in
+        # the rules; for ordinary people, who recite Hafs, without its habits.
+        merge = put_in(merger(vocab.tokens, plain_vocab.tokens, to))
+        of_hafs = merge if apart else put_in(hafs_merger(
+            vocab.tokens, plain_vocab.tokens))
+        tags, hafs_tags = (put_in(m(vocab.tokens))
+                           for m in (tagger, hafs_tagger))
     if zipformer:
         import copy
 
         import zipformer_student as zs
 
-        model = zs.ZipStudent(zs.Config(vocab=len(vocab.tokens) + 1,
-                                        chunk=args.chunk)).to(device)
-        optimizer, eden = zs.optimiser(model, args.lr, epochs=args.lr_epochs)
+        model = zs.ZipStudent(zs.Config(vocab=(
+            len(TAGS) if args.heads and apart else len(vocab.tokens)) + 1,
+                                        writes=args.heads or "",
+                                        chunk=args.chunk,
+                                        simple=len(plain_vocab.tokens) + 1
+                                        if plain_vocab else 0,
+                                        sound="kaldi" if args.start else "own"))
+        if args.start:
+            zs.begin_from(model, args.start)
+            print(f"beginning with the ears of {args.start}", flush=True)
+        model = model.to(device)
+        optimizer, eden = zs.optimiser(model, args.lr, epochs=args.lr_epochs,
+                                       head=0.045 if args.start else None)
         average = copy.deepcopy(model)
     else:
         model = Student(Config(vocab=len(vocab.tokens) + 1, width=args.width,
@@ -605,6 +709,7 @@ def main(argv=None) -> int:
     print(f"{a_pass:,} steps to a pass; {args.steps / a_pass:.1f} passes",
           flush=True)
     _, score_plain = loader(plain, False)
+    score_folks = loader(folks, False)[1] if folks else None
     pick = random.Random(step)
     began, first, totals = time.time(), step, collections.Counter()
     while step < args.steps:
@@ -615,7 +720,9 @@ def main(argv=None) -> int:
                 continue
             if zipformer:
                 # The authors' schedules count batches of 600 seconds.
-                model.progress(step * args.max_batch_seconds / 600)
+                # One already trained is past the easing in.
+                model.progress(step * args.max_batch_seconds / 600
+                               + (100000 if args.start else 0))
                 eden.step_batch(step)
                 eden.step_epoch(step / a_pass)
             else:
@@ -628,11 +735,48 @@ def main(argv=None) -> int:
             # Different chunks, so that the phone may choose.
             chunk = pick.choice([args.chunk // 2, args.chunk, args.chunk * 2])
             with torch.autocast(device, dtype=dtype, enabled=dtype is not None):
-                logits = model(put["waves"], put["samples"], chunk=chunk)
-            by_label = ctc(logits, put["labels"], frames, put["sizes"])
-            by_teacher = teach(logits, put["target"], frames, put["has"],
-                               late=args.late)
+                logits = model(put["waves"], put["samples"], chunk=chunk,
+                               **({"both": True} if args.heads else {}))
+            logits, letters = logits if args.heads else (logits, None)
+            # Ordinary people recite Hafs: not for all of Warsh's sounds.
+            warsh = ~put["ordinary"]
+            by_label = by_teacher = logits.sum() * 0.0
+            if letters is None or not apart:
+                if bool(warsh.any()):
+                    by_label = ctc(logits[warsh], put["labels"][warsh],
+                                   frames[warsh], put["sizes"][warsh])
+                    by_teacher = teach(logits, put["target"], frames,
+                                       put["has"] & warsh, late=args.late)
+            if letters is not None:
+                of = lambda one, other: torch.where(
+                    warsh[:, None, None], put["target"] @ one,
+                    put["target"] @ other)
+                if apart:
+                    also_kl, by_teacher = teach_together(
+                        [(letters, of(merge, of_hafs)),
+                         (logits, of(tags, hafs_tags))],
+                        frames, put["has"], late=args.late)
+                else:
+                    also_kl = teach(letters, of(merge, of_hafs), frames,
+                                    put["has"], late=args.late)
+                known = put["known"]
+                ids, sizes = (x.to(device) for x in
+                              labels_in(batch["tokens"], codes, to))
+                also_ctc = letters.sum() * 0.0
+                if bool(known.any()):
+                    also_ctc = ctc(letters[known], ids[known],
+                                   frames[known], sizes[known])
+                theirs = put["ordinary"] & known
+                if not apart and bool(theirs.any()):
+                    # Whether heavy or light is not asked of them.
+                    said = (logits[theirs].float().softmax(-1) @ merge
+                            ).clamp_min(1e-8).log()
+                    by_label = by_label + theirs.float().mean() * ctc(
+                        said, ids[theirs], frames[theirs], sizes[theirs])
             loss = by_label + args.kl * by_teacher
+            if letters is not None:
+                loss = loss + also_ctc + args.kl * also_kl
+                totals.update(lctc=also_ctc.item(), lkl=also_kl.item())
             optimizer.zero_grad(set_to_none=True)
             if not torch.isfinite(loss):
                 print(f"  step {step}: loss {float(loss)}; skipped", flush=True)
@@ -656,19 +800,33 @@ def main(argv=None) -> int:
                 took, n = time.time() - began, totals["n"]
                 values = {"train/ctc": totals["ctc"] / n,
                           "train/kl": totals["kl"] / n,
+                          **({"letters/ctc": totals["lctc"] / n,
+                              "letters/kl": totals["lkl"] / n}
+                             if args.heads else {}),
                           "train/lr": optimizer.param_groups[0]["lr"],
                           "speed/steps_a_second": (step - first) / took,
                           "speed/times_real": totals["heard"] / took}
                 print(f"step {step}: " + "  ".join(
-                    f"{k.split('/')[1]} {v:.4g}" for k, v in values.items()),
+                    f"{k.replace('train/', '').replace('speed/', '')} {v:.4g}"
+                    for k, v in values.items()),
                     flush=True)
                 tracker.log(values, step=step)
                 began, first = time.time(), step
                 totals.clear()
             if step % args.eval_every == 0 or step == args.steps:
                 kept = model if average is None else average
-                scores = evaluate(kept, score_plain, vocab, device, dtype)
-                worth = 1 - min(1.0, scores["per"])
+                how = dict(plain=plain_vocab, to=to, full=not apart
+                           ) if args.heads else {}
+                scores = evaluate(kept, score_plain, vocab, device, dtype,
+                                  **how)
+                right = [scores["letters"] if args.heads else scores["per"]]
+                if score_folks:
+                    # Ayat none of the others recite.
+                    scores["ordinary"] = evaluate(
+                        kept, score_folks, vocab, device, dtype,
+                        **how)["letters"]
+                    right.append(scores["ordinary"])
+                worth = 1 - min(1.0, sum(right) / len(right))
                 print(f"== step {step}: " + "  ".join(
                     f"{k} {v:.4f}" for k, v in scores.items()), flush=True)
                 tracker.log({f"eval/{k}": v for k, v in scores.items()},

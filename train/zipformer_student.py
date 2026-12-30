@@ -27,7 +27,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "zipformer_icefall"))
 
 from optim import Eden, ScaledAdam  # noqa: E402
 from scaling import ScheduledFloat  # noqa: E402
-from student import FRAME, HOP, MELS, WINDOW, Features, Student  # noqa: E402
+from student import (FRAME, HOP, MELS, WINDOW, Features,  # noqa: E402
+                     KaldiFeatures, Student)
 from subsampling import Conv2dSubsampling  # noqa: E402
 from zipformer import Zipformer2  # noqa: E402
 
@@ -50,6 +51,9 @@ class Config:
     down: Tuple[int, ...] = (1, 2, 4, 8, 4, 2)
     left: int = 32               # frames of 40 ms looked back: 1.28 s
     chunk: int = 8               # frames answered at a time: 0.32 s
+    sound: str = "own"           # or "kaldi", when it began as icefall's
+    simple: int = 0              # outputs of the second last layer, if any
+    writes: str = ""             # which two, by name: see simple.py
 
     def to_dict(self) -> Dict[str, object]:
         return asdict(self)
@@ -59,7 +63,8 @@ class ZipStudent(nn.Module):
     def __init__(self, config: Optional[Config] = None) -> None:
         super().__init__()
         c = self.config = config or Config()
-        self.features = Features()
+        self.features = (KaldiFeatures() if c.sound == "kaldi"
+                         else Features())
         self.embed = Conv2dSubsampling(
             MELS, c.width[0], dropout=ScheduledFloat((0.0, 0.3),
                                                      (20000.0, 0.1)))
@@ -75,6 +80,9 @@ class ZipStudent(nn.Module):
             left_context_frames=(2 * c.left,))
         self.head = nn.Sequential(nn.Dropout(0.1),
                                   nn.Linear(max(c.width), c.vocab))
+        # The sounds a beginner is held to (simple.py), from the same ears.
+        self.letters = (nn.Sequential(nn.Dropout(0.1), nn.Linear(
+            max(c.width), c.simple)) if c.simple else None)
 
     frames = staticmethod(Student.frames)
 
@@ -85,8 +93,9 @@ class ZipStudent(nn.Module):
                 module.batch_count = batches
 
     def forward(self, wave: torch.Tensor, samples: Optional[torch.Tensor] = None,
-                chunk: Optional[int] = None) -> torch.Tensor:
-        """``[batch, samples] -> [batch, frames, vocab]`` before softmax."""
+                chunk: Optional[int] = None, both: bool = False):
+        """``[batch, samples] -> [batch, frames, vocab]`` before softmax.
+        ``both``: that and the simple sounds, as a pair."""
         with torch.autocast(wave.device.type, enabled=False):
             x = self.features(wave.float())
         short = -x.size(1) % 4
@@ -102,14 +111,15 @@ class ZipStudent(nn.Module):
         pad = torch.arange(x.size(1), device=x.device)[None] >= real[:, None]
         self.encoder.chunk_size = (2 * (chunk or self.config.chunk),)
         out, _ = self.encoder(x.transpose(0, 1), real, pad)
-        return self.head(out.transpose(0, 1))
+        out = out.transpose(0, 1)
+        return (self.head(out), self.letters(out)) if both else self.head(out)
 
     def _silence(self, like: torch.Tensor, frames: int) -> torch.Tensor:
         quiet = self.features(like.new_zeros(1, HOP))
         return quiet.expand(len(like), frames, MELS)
 
-    def begin(self) -> "Listening":
-        return Listening(self)
+    def begin(self, simple: bool = False) -> "Listening":
+        return Listening(self, simple)
 
 
 class Listening:
@@ -120,8 +130,11 @@ class Listening:
     the rest.
     """
 
-    def __init__(self, model: ZipStudent) -> None:
+    def __init__(self, model: ZipStudent, simple: bool = False) -> None:
+        """``simple``: answer in the simple sounds."""
         self.model, c = model, model.config
+        self.last = model.letters if simple else model.head
+        self.vocab = c.simple if simple else c.vocab
         p = next(model.parameters())
         self.wave = p.new_zeros(1, WINDOW - HOP)
         self.mels = model._silence(p.new_zeros(1, 1, 1), BEFORE)
@@ -165,7 +178,7 @@ class Listening:
         out, _, self.states = m.encoder.streaming_forward(
             x.transpose(0, 1), torch.tensor([t], device=x.device),
             self.states, mask)
-        return m.head(out.transpose(0, 1))[0]
+        return self.last(out.transpose(0, 1))[0]
 
     @torch.no_grad()
     def hear(self, wave: torch.Tensor) -> torch.Tensor:
@@ -177,7 +190,7 @@ class Listening:
         while self.made is not None and self.made.size(2) >= size + 3:
             out.append(self._answer(size))
         return (torch.cat(out) if out
-                else self.wave.new_zeros(0, self.model.config.vocab))
+                else self.wave.new_zeros(0, self.vocab))
 
     @torch.no_grad()
     def end(self) -> torch.Tensor:
@@ -187,13 +200,38 @@ class Listening:
         while self.made is not None and self.made.size(2) > 3:
             out.append(self._answer(min(size, self.made.size(2) - 3)))
         return (torch.cat(out) if out
-                else self.wave.new_zeros(0, self.model.config.vocab))
+                else self.wave.new_zeros(0, self.vocab))
+
+
+def begin_from(model: ZipStudent, path) -> None:
+    """Take the ears of an icefall model of this size, not what it writes.
+
+    ``path`` is its state dict. Everything but the last layer has to be there
+    and fit, or this raises: a layer left random would only look like a poor
+    result."""
+    theirs = torch.load(path, map_location="cpu", weights_only=True)
+    theirs = theirs.get("model", theirs)
+    ears = {k.replace("encoder_embed.", "embed.", 1): v
+            for k, v in theirs.items()
+            if k.startswith(("encoder_embed.", "encoder."))}
+    missing, unknown = model.load_state_dict(ears, strict=False)
+    missing = [k for k in missing if not k.startswith(("head.", "letters."))]
+    if missing or unknown:
+        raise ValueError(f"not this model: lacks {missing[:3]}, "
+                         f"has {unknown[:3]}")
 
 
 def optimiser(model: nn.Module, rate: float = 0.045, batches: float = 7500,
-              epochs: float = 3.5) -> Tuple[ScaledAdam, Eden]:
-    """The authors' own, which the model is designed around."""
+              epochs: float = 3.5, head: Optional[float] = None
+              ) -> Tuple[ScaledAdam, Eden]:
+    """The authors' own, which the model is designed around. ``head``: another
+    rate for the last layers, when only those are new."""
     named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
-    adam = ScaledAdam([{"named_params": named, "lr": rate}], lr=rate,
-                      clipping_scale=2.0)
+    new = lambda name: name.startswith(("head.", "letters."))
+    last = [x for x in named if head and new(x[0])]
+    rest = [x for x in named if not (last and new(x[0]))]
+    groups = [{"named_params": rest, "lr": rate}]
+    if last:
+        groups.append({"named_params": last, "lr": head})
+    adam = ScaledAdam(groups, lr=rate, clipping_scale=2.0)
     return adam, Eden(adam, batches, epochs, warmup_start=0.1)
