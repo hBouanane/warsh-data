@@ -11,5 +11,5 @@ place. Copy a card to the repository named in its row as `README.md`.
 | `warsh-clean.md` | dataset `Haitam03/warsh-clean` (new) | template: `train/build_clean.py` fills in the numbers and writes `out/clean/README.md` |
 | `warsh-segments-v3.md` | dataset `Haitam03/warsh-segments-v3` | not uploaded |
 | `warsh-phonemes-v3.md` | dataset `Haitam03/warsh-phonemes-v3` | not uploaded |
-| `whisper-warsh-small.md` | model `Haitam03/whisper-warsh-small` | not uploaded |
+| `whisper-warsh-small.md` | model `Haitam03/whisper-warsh-small` | uploaded 30 December 2026 |
 | `superseded.md` | `warsh-phonemes`, `warsh-phonemes-v2`, `warsh-segments` | text to put at the top of each |
