@@ -1,6 +1,18 @@
 # warsh-data
 
-Build a Warsh recitation dataset from raw recordings.
+The data and the training behind [Mutqin](https://mutqin.quran-warsh.workers.dev),
+which follows a Warsh recitation on a phone and shows where it slipped.
+
+| read | for |
+|---|---|
+| [docs/HISTORY.md](docs/HISTORY.md) | what was tried, what it gave, what was decided |
+| [docs/DATA.md](docs/DATA.md) | every dataset, how it was cleaned, how to rebuild it |
+| [docs/MODELS.md](docs/MODELS.md) | every model, its scores, where its files are |
+| [train/README.md](train/README.md) | how the large model is trained |
+| [cloud/README.md](cloud/README.md) | the cloud machine |
+
+The rest of this page is the first half of the work: from raw recordings to a
+labelled corpus.
 
 Stage 1 — **waqf segmentation**. Long recitation recordings are cut at stops using
 [`obadx/recitation-segmenter-v2`](https://huggingface.co/obadx/recitation-segmenter-v2)
@@ -352,10 +364,10 @@ nothing about the sixteenth — which is the one the product meets.
 
 **Join consecutive segments.** Every clip ends where a reciter stopped, so a
 model trained on them alone learns that a pause means the end of the audio.
-Joining neighbours puts a pause in the middle, where it promises nothing. Both
-labels are already known, so it costs nothing — and the join is phonemised as
-*one* span, because the reciter paused and carried on: the word before the
-pause keeps its final vowel.
+Joining neighbours puts a pause in the middle, where it promises nothing. Each
+part is phonemised as stopped on, since that is what the reciter did, with the
+stop `|` between them. The audio is cut from the recording in one piece, with
+its real silence.
 
 **Drop the unlabelled.** A clip past the recogniser's window was never
 transcribed, so its stored distance of 1.0 is the absence of a measurement
@@ -398,7 +410,7 @@ waqf and real recordings are not, since people press record and then wait.
 pip install -e ".[dev]" && python -m pytest
 ```
 
-62 tests, no network and no GPU: the segmenter and the Hub API are both stubbed,
+No network and no GPU: the segmenter and the Hub API are both stubbed,
 so the suite runs anywhere. That is deliberate -- the bugs it exists to catch are
 in the plumbing (does the final shard actually get pushed? does a drop renumber
 its neighbours?), not in the model.

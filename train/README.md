@@ -1,4 +1,7 @@
-# Training
+# Training the large model
+
+> Written for the first model, v1, on a Colab T4. What v2 and the phone model
+> were really trained with is in [docs/MODELS.md](../docs/MODELS.md).
 
 A CTC phoneme recogniser for Warsh recitation, as the first half of an
 error detector: the model writes down what was *said*, the reference says what
