@@ -2,7 +2,7 @@
 
 The notebooks behind `warsh-segments` and the first models, as they were run on
 Lightning. Kept as a record: nothing here is used any more. Outputs and keys
-were taken out.
+were taken out. When each part was made, with links to check it: [DATES.md](DATES.md).
 
 | notebook | what it does |
 |---|---|

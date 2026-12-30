@@ -20,7 +20,10 @@ datasets:
 
 [Whisper small](https://huggingface.co/openai/whisper-small) fine-tuned to write
 Warsh recitation as Arabic text with its vowels, in the spelling of the Warsh
-mushaf.
+mushaf. Uploaded on
+[23 May 2026](https://huggingface.co/Haitam03/whisper-warsh-small/commit/5452922967cdb93bda0073a5d09ebefbdb1e26bf),
+from a dataset uploaded on
+[18 April 2026](https://huggingface.co/datasets/Haitam03/warsh-segments/commit/c8f062c6103c84a005a174e6b1a621dee730a354).
 
 ## Results
 
