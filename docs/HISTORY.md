@@ -95,6 +95,15 @@ letters one by one. The app has a port in Dart, with its own later rules.
 - It stays in this repository. Training uses the labels and the changes to the
   sound from `src/warshdata`, so two repositories would have to change together.
 
+## 1 January: the phone model on Hafs
+
+clean-12000 was trained on Warsh, with ordinary people and a few masters in
+Hafs beside it. Against the Hafs text it makes **1.0%** of errors on al-Husary
+and **2.3%** on Abdulbasit (Murattal). Followed by the app as Hafs, 200 clips
+with 902 words of masters gave no wrong mark. That says nothing yet of ordinary
+people, or of how many mistakes are told. Since 0.25.0 the app has Hafs beside
+Warsh, with the same model.
+
 ## Tried and left
 
 | idea | why |
