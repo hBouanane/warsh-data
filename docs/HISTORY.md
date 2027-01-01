@@ -102,8 +102,33 @@ Hafs beside it. Against the Hafs text it makes **1.0%** of errors on al-Husary
 and **2.3%** on Abdulbasit (Murattal). Followed by the app as Hafs, 200 clips
 with 902 words of masters gave no wrong mark. **Both voices were in the
 training** (`train/hafs.py`), though none of the 200 clips, so these numbers flatter. The fair one is the 732 clips of ordinary people held out, all Hafs:
-5.4% in the training log. Not measured: how many mistakes are told in Hafs. Since 0.25.0 the app has Hafs beside
-Warsh, with the same model.
+5.4% in the training log. Since 0.25.0 the app has Hafs beside Warsh, with the same model.
+
+**How many mistakes it tells in Hafs.** Recitations are never altered, so real
+mistakes were found another way: real Warsh masters, followed by the app as if
+they recited Hafs. A word that Warsh says with another letter, hamza or vowel is
+then a mistake that is known in advance.
+
+| | told |
+|---|---|
+| Another letter | 15 of 15 |
+| A hamza more or less | 67 of 73 |
+| Another vowel | 0 of 1 |
+| Together | **82 of 89** |
+| Wrong marks, masters of Hafs | 0 in 902 words |
+| Wrong marks, ordinary people | 4 in 160 words (36 clips; the one real slip was told) |
+
+Before, 2 of 6 letters and 9 of 15 hamzas were told on 93 of these clips. The app
+now knows what the other riwayah says at each word and listens for it. This
+was worked out on the other 214 clips. On the 93: letters 6 of 6, hamzas 12 of 15.
+What this does not show: the vowels (one case only), and mistakes of memory by
+ordinary people in Hafs, of which there are no recordings. The samples are small.
+
+**The text in the app, 1 January.** Both riwayat are now the King Fahd Complex's
+own files, character for character: Hafs 3.0 (`UthmanicHafs-v-3.0.docx`) and
+Warsh 2.1 (`warshData_v2-1.json`). Before, 57 words of Warsh were written a
+little differently (openings without vowels, signs of sajdah, a few forms of
+hamza). No letter that is recited changed, so the labels here stay as they are.
 
 ## Tried and left
 
