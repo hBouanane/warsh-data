@@ -15,7 +15,8 @@ Private storage on Hugging Face was full in December 2026. On the 30th,
 `warsh-ctc-v1-checkpoints` was deleted: 25 GB of v1's training states. Its step
 12,000 is the public `warsh-ctc-v1`. v1's training can no longer be resumed.
 
-It also follows Hafs: 1.0% and 2.3% of errors on two masters, see
+It also follows Hafs: 1.0% and 2.3% of errors on two masters it was trained on,
+5.4% on ordinary people it was not; see
 `HISTORY.md`, 1 January.
 
 ## The first ones, April and May
